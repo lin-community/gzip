@@ -1,0 +1,667 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun All256Bytes() -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < 256 {
+		out.Push(i as U8)
+		i += 1
+	}
+	out
+}
+
+fun Pad2Digits(n: I64) -> String {
+	if n < 10 {
+		"0${n}"
+	} else {
+		"${n}"
+	}
+}
+
+fun BuildExpectedDynamicLogText() -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < 24 {
+		sb.Append("entry[")
+		sb.Append(Pad2Digits(i))
+		sb.Append("]: protocol=RFC1951_DEFLATE_DYNAMIC_HUFFMAN window=32768 status=READY\n")
+		i += 1
+	}
+	sb.Build()
+}
+
+fun MustDeflateDecompress(t: ^testing.Test, raw: List[U8]) -> List[U8] {
+	match DeflateDecompress(raw) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("DeflateDecompress failed: " + e)
+			let empty: List[U8] = []
+			empty
+		}
+	}
+}
+
+fun MustZlibDecompress(t: ^testing.Test, raw: List[U8]) -> List[U8] {
+	match ZlibDecompress(raw) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("ZlibDecompress failed: " + e)
+			let empty: List[U8] = []
+			empty
+		}
+	}
+}
+
+fun MustGzipDecompress(t: ^testing.Test, raw: List[U8]) -> List[U8] {
+	match GzipDecompress(raw) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("GzipDecompress failed: " + e)
+			let empty: List[U8] = []
+			empty
+		}
+	}
+}
+
+fun AssertIsErr[T](t: ^testing.Test, res: Result[T, String], label: String) {
+	match res {
+		.Ok(_) => t.Fail("expected error for " + label + ", but got Ok")
+		.Err(_) => t.Assert(true)
+	}
+}
+
+fun CloneByteList(src: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	for b in src {
+		out.Push(b)
+	}
+	out
+}
+
+@Test
+fun TestCrc32AndAdler32Vectors(t: ^testing.Test) {
+	let empty: List[U8] = []
+	t.Equal(Crc32(empty), 0x00000000 as U32)
+	t.Equal(Crc32Bytes(empty), 0x00000000 as U32)
+	t.Equal(Adler32(empty), 0x00000001 as U32)
+	t.Equal(Adler32Bytes(empty), 0x00000001 as U32)
+
+	let digits = StringToBytes("123456789")
+	t.Equal(Crc32(digits), 0xCBF43926 as U32)
+	t.Equal(Crc32Bytes(digits), 0xCBF43926 as U32)
+	t.Equal(Adler32(digits), 0x091E01DE as U32)
+	t.Equal(Adler32Bytes(digits), 0x091E01DE as U32)
+
+	let wiki = StringToBytes("Wikipedia")
+	t.Equal(Adler32(wiki), 0x11E60398 as U32)
+
+	let binNul: List[U8] = [0x00 as U8, 0xFF as U8, 0x00 as U8, 0x80 as U8, 0x42 as U8, 0x00 as U8]
+	t.Equal(Crc32(binNul), 0x58DC5028 as U32)
+	t.Equal(Adler32(binNul), 0x070501C2 as U32)
+
+	let all256 = All256Bytes()
+	t.Equal(Crc32(all256), 0x29058C73 as U32)
+	t.Equal(Adler32(all256), 0xADF67F81 as U32)
+
+	// > 5552-byte payload crossing ADLER_NMAX modulo chunk boundary (6160 bytes with 0x00 and 0xFF)
+	let chunkUnit: List[U8] = []
+	for b in StringToBytes("Lin-RFC1950-Adler32-") {
+		chunkUnit.Push(b)
+	}
+	chunkUnit.Push(0x00 as U8)
+	chunkUnit.Push(0xFF as U8)
+
+	let big6160: List[U8] = []
+	var rep: I64 = 0
+	for rep < 280 {
+		for b in chunkUnit {
+			big6160.Push(b)
+		}
+		rep += 1
+	}
+	t.Equal(big6160.Len(), 6160)
+	t.Equal(Adler32(big6160), 0xFCF63F6A as U32)
+}
+
+@Test
+fun TestCZlibDynamicHuffmanInterop(t: ^testing.Test) {
+	let expectedText = BuildExpectedDynamicLogText()
+	let expectedBytes = StringToBytes(expectedText)
+	t.Equal(expectedBytes.Len(), 1872)
+
+	// Pre-computed via python3 C zlib.compress(..., level=6) where BFINAL=1, BTYPE=10 (Dynamic Huffman)
+	let cZlibRawDyn: List[U8] = [0xAD as U8, 0xD3 as U8, 0x3D as U8, 0x0A as U8, 0xC2 as U8, 0x30 as U8, 0x18 as U8, 0x06 as U8, 0xE0 as U8, 0xDD as U8, 0x53 as U8, 0xE4 as U8, 0x08 as U8, 0x7D as U8, 0xBF as U8, 0xDA as U8, 0x3F as U8, 0x21 as U8, 0x43 as U8, 0x68 as U8, 0x12 as U8, 0x14 as U8, 0x6C as U8, 0x87 as U8, 0xA2 as U8, 0x43 as U8, 0x11 as U8, 0x29 as U8, 0xA2 as U8, 0x1D as U8, 0x04 as U8, 0x69 as U8, 0xA4 as U8, 0x8D as U8, 0x14 as U8, 0x6F as U8, 0xEF as U8, 0xE0 as U8, 0x15 as U8, 0xDE as U8, 0x0B as U8, 0x3C as U8, 0xDB as U8, 0x33 as U8, 0x4E as U8, 0x71 as U8, 0xFE as U8, 0x5E as U8, 0x92 as U8, 0xE4 as U8, 0xBA as U8, 0x53 as U8, 0xEF as U8, 0x39 as U8, 0xC4 as U8, 0x70 as U8, 0x0F as U8, 0x2F as U8, 0xDD as U8, 0xF9 as U8, 0x1A as U8, 0x55 as U8, 0x86 as U8, 0xC1 as U8, 0x3A as U8, 0x7F as U8, 0x34 as U8, 0x27 as U8, 0x37 as U8, 0xD8 as U8, 0xBE as U8, 0x35 as U8, 0xCD as U8, 0xA1 as U8, 0x1E as U8, 0xF6 as U8, 0x67 as U8, 0xEF as U8, 0x1B as U8, 0xD3 as U8, 0xAA as U8, 0xF5 as U8, 0x39 as U8, 0x3D as U8, 0xC2 as U8, 0xAA as U8, 0x53 as U8, 0x29 as U8, 0xF2 as U8, 0x52 as U8, 0x2D as U8, 0xF1 as U8, 0x16 as U8, 0x3F as U8, 0x8B as U8, 0xEE as U8, 0x9C as U8, 0xB1 as U8, 0xFD as U8, 0x66 as U8, 0xFC as U8, 0x6B as U8, 0xA0 as U8, 0x6A as U8, 0x42 as U8, 0xD5 as U8, 0x52 as U8, 0xAA as U8, 0xB6 as U8, 0xA5 as U8, 0x6A as U8, 0x19 as U8, 0x55 as U8, 0xCB as U8, 0xA9 as U8, 0x5A as U8, 0x41 as U8, 0xD5 as U8, 0x4A as U8, 0xAA as U8, 0x56 as U8, 0x31 as U8, 0x35 as U8, 0x50 as U8, 0x2F as U8, 0x80 as U8, 0x7A as U8, 0x01 as U8, 0xD4 as U8, 0x0B as U8, 0xA0 as U8, 0x5E as U8, 0x00 as U8, 0xF5 as U8, 0x02 as U8, 0xA8 as U8, 0x17 as U8, 0x40 as U8, 0xBD as U8, 0x00 as U8, 0xEA as U8, 0x05 as U8, 0x50 as U8, 0x2F as U8, 0x80 as U8, 0x7A as U8, 0x41 as U8, 0xA8 as U8, 0x17 as U8, 0x84 as U8, 0x7A as U8, 0x41 as U8, 0xA8 as U8, 0x17 as U8, 0x84 as U8, 0x74 as U8, 0xE1 as U8, 0x07 as U8]
+	// Confirm BTYPE == 2 (Dynamic Huffman)
+	t.Equal(cZlibRawDyn[0] as I64 >> 1 & 3, 2)
+	let rawOut = MustDeflateDecompress(t, cZlibRawDyn)
+	t.Assert(EqualBytes(rawOut, expectedBytes))
+
+	// Pre-computed C zlib.compress(expectedBytes, level=6)
+	let cZlibWrapped: List[U8] = [0x78 as U8, 0x9C as U8, 0xAD as U8, 0xD3 as U8, 0x3D as U8, 0x0A as U8, 0xC2 as U8, 0x30 as U8, 0x18 as U8, 0x06 as U8, 0xE0 as U8, 0xDD as U8, 0x53 as U8, 0xE4 as U8, 0x08 as U8, 0x7D as U8, 0xBF as U8, 0xDA as U8, 0x3F as U8, 0x21 as U8, 0x43 as U8, 0x68 as U8, 0x12 as U8, 0x14 as U8, 0x6C as U8, 0x87 as U8, 0xA2 as U8, 0x43 as U8, 0x11 as U8, 0x29 as U8, 0xA2 as U8, 0x1D as U8, 0x04 as U8, 0x69 as U8, 0xA4 as U8, 0x8D as U8, 0x14 as U8, 0x6F as U8, 0xEF as U8, 0xE0 as U8, 0x15 as U8, 0xDE as U8, 0x0B as U8, 0x3C as U8, 0xDB as U8, 0x33 as U8, 0x4E as U8, 0x71 as U8, 0xFE as U8, 0x5E as U8, 0x92 as U8, 0xE4 as U8, 0xBA as U8, 0x53 as U8, 0xEF as U8, 0x39 as U8, 0xC4 as U8, 0x70 as U8, 0x0F as U8, 0x2F as U8, 0xDD as U8, 0xF9 as U8, 0x1A as U8, 0x55 as U8, 0x86 as U8, 0xC1 as U8, 0x3A as U8, 0x7F as U8, 0x34 as U8, 0x27 as U8, 0x37 as U8, 0xD8 as U8, 0xBE as U8, 0x35 as U8, 0xCD as U8, 0xA1 as U8, 0x1E as U8, 0xF6 as U8, 0x67 as U8, 0xEF as U8, 0x1B as U8, 0xD3 as U8, 0xAA as U8, 0xF5 as U8, 0x39 as U8, 0x3D as U8, 0xC2 as U8, 0xAA as U8, 0x53 as U8, 0x29 as U8, 0xF2 as U8, 0x52 as U8, 0x2D as U8, 0xF1 as U8, 0x16 as U8, 0x3F as U8, 0x8B as U8, 0xEE as U8, 0x9C as U8, 0xB1 as U8, 0xFD as U8, 0x66 as U8, 0xFC as U8, 0x6B as U8, 0xA0 as U8, 0x6A as U8, 0x42 as U8, 0xD5 as U8, 0x52 as U8, 0xAA as U8, 0xB6 as U8, 0xA5 as U8, 0x6A as U8, 0x19 as U8, 0x55 as U8, 0xCB as U8, 0xA9 as U8, 0x5A as U8, 0x41 as U8, 0xD5 as U8, 0x4A as U8, 0xAA as U8, 0x56 as U8, 0x31 as U8, 0x35 as U8, 0x50 as U8, 0x2F as U8, 0x80 as U8, 0x7A as U8, 0x01 as U8, 0xD4 as U8, 0x0B as U8, 0xA0 as U8, 0x5E as U8, 0x00 as U8, 0xF5 as U8, 0x02 as U8, 0xA8 as U8, 0x17 as U8, 0x40 as U8, 0xBD as U8, 0x00 as U8, 0xEA as U8, 0x05 as U8, 0x50 as U8, 0x2F as U8, 0x80 as U8, 0x7A as U8, 0x41 as U8, 0xA8 as U8, 0x17 as U8, 0x84 as U8, 0x7A as U8, 0x41 as U8, 0xA8 as U8, 0x17 as U8, 0x84 as U8, 0x74 as U8, 0xE1 as U8, 0x07 as U8, 0x33 as U8, 0xCE as U8, 0x4E as U8, 0xE9 as U8]
+	let zlibOut = MustZlibDecompress(t, cZlibWrapped)
+	t.Assert(EqualBytes(zlibOut, expectedBytes))
+
+	// Pre-computed Python gzip.GzipFile(filename="entries.log", mtime=1700000000, compresslevel=6)
+	let pyGzipDyn: List[U8] = [0x1F as U8, 0x8B as U8, 0x08 as U8, 0x08 as U8, 0x00 as U8, 0xF1 as U8, 0x53 as U8, 0x65 as U8, 0x00 as U8, 0xFF as U8, 0x65 as U8, 0x6E as U8, 0x74 as U8, 0x72 as U8, 0x69 as U8, 0x65 as U8, 0x73 as U8, 0x2E as U8, 0x6C as U8, 0x6F as U8, 0x67 as U8, 0x00 as U8, 0xAD as U8, 0xD3 as U8, 0x3D as U8, 0x0A as U8, 0xC2 as U8, 0x30 as U8, 0x18 as U8, 0x06 as U8, 0xE0 as U8, 0xDD as U8, 0x53 as U8, 0xE4 as U8, 0x08 as U8, 0x7D as U8, 0xBF as U8, 0xDA as U8, 0x3F as U8, 0x21 as U8, 0x43 as U8, 0x68 as U8, 0x12 as U8, 0x14 as U8, 0x6C as U8, 0x87 as U8, 0xA2 as U8, 0x43 as U8, 0x11 as U8, 0x29 as U8, 0xA2 as U8, 0x1D as U8, 0x04 as U8, 0x69 as U8, 0xA4 as U8, 0x8D as U8, 0x14 as U8, 0x6F as U8, 0xEF as U8, 0xE0 as U8, 0x15 as U8, 0xDE as U8, 0x0B as U8, 0x3C as U8, 0xDB as U8, 0x33 as U8, 0x4E as U8, 0x71 as U8, 0xFE as U8, 0x5E as U8, 0x92 as U8, 0xE4 as U8, 0xBA as U8, 0x53 as U8, 0xEF as U8, 0x39 as U8, 0xC4 as U8, 0x70 as U8, 0x0F as U8, 0x2F as U8, 0xDD as U8, 0xF9 as U8, 0x1A as U8, 0x55 as U8, 0x86 as U8, 0xC1 as U8, 0x3A as U8, 0x7F as U8, 0x34 as U8, 0x27 as U8, 0x37 as U8, 0xD8 as U8, 0xBE as U8, 0x35 as U8, 0xCD as U8, 0xA1 as U8, 0x1E as U8, 0xF6 as U8, 0x67 as U8, 0xEF as U8, 0x1B as U8, 0xD3 as U8, 0xAA as U8, 0xF5 as U8, 0x39 as U8, 0x3D as U8, 0xC2 as U8, 0xAA as U8, 0x53 as U8, 0x29 as U8, 0xF2 as U8, 0x52 as U8, 0x2D as U8, 0xF1 as U8, 0x16 as U8, 0x3F as U8, 0x8B as U8, 0xEE as U8, 0x9C as U8, 0xB1 as U8, 0xFD as U8, 0x66 as U8, 0xFC as U8, 0x6B as U8, 0xA0 as U8, 0x6A as U8, 0x42 as U8, 0xD5 as U8, 0x52 as U8, 0xAA as U8, 0xB6 as U8, 0xA5 as U8, 0x6A as U8, 0x19 as U8, 0x55 as U8, 0xCB as U8, 0xA9 as U8, 0x5A as U8, 0x41 as U8, 0xD5 as U8, 0x4A as U8, 0xAA as U8, 0x56 as U8, 0x31 as U8, 0x35 as U8, 0x50 as U8, 0x2F as U8, 0x80 as U8, 0x7A as U8, 0x01 as U8, 0xD4 as U8, 0x0B as U8, 0xA0 as U8, 0x5E as U8, 0x00 as U8, 0xF5 as U8, 0x02 as U8, 0xA8 as U8, 0x17 as U8, 0x40 as U8, 0xBD as U8, 0x00 as U8, 0xEA as U8, 0x05 as U8, 0x50 as U8, 0x2F as U8, 0x80 as U8, 0x7A as U8, 0x41 as U8, 0xA8 as U8, 0x17 as U8, 0x84 as U8, 0x7A as U8, 0x41 as U8, 0xA8 as U8, 0x17 as U8, 0x84 as U8, 0x74 as U8, 0xE1 as U8, 0x07 as U8, 0x68 as U8, 0x8A as U8, 0x52 as U8, 0xC4 as U8, 0x50 as U8, 0x07 as U8, 0x00 as U8, 0x00 as U8]
+	match GzipDecompressWithMeta(pyGzipDyn) {
+		.Ok(res) => {
+			t.Equal(BytesToString(res.0), expectedText)
+			t.Equal(res.1.filename, "entries.log")
+			t.Equal(res.1.mtime, 1700000000 as U32)
+			t.Equal(res.1.os, 255 as U8)
+		}
+		.Err(e) => t.Fail("GzipDecompressWithMeta failed: " + e)
+	}
+}
+
+@Test
+fun TestCZlibMultiBlockStoredFixedDynamicAndOverlappingRle(t: ^testing.Test) {
+	// Pre-computed C zlib raw DEFLATE stream combining BTYPE=00 (Stored), BTYPE=01 (Fixed Huffman with dist=1 & dist=3 overlapping RLE), and BTYPE=10 (Dynamic Huffman)
+	let multiRaw: List[U8] = [0x00 as U8, 0x18 as U8, 0x00 as U8, 0xE7 as U8, 0xFF as U8, 0x00 as U8, 0xFF as U8, 0x53 as U8, 0x54 as U8, 0x4F as U8, 0x52 as U8, 0x45 as U8, 0x44 as U8, 0x5F as U8, 0x42 as U8, 0x4C as U8, 0x4F as U8, 0x43 as U8, 0x4B as U8, 0x5F as U8, 0x50 as U8, 0x41 as U8, 0x59 as U8, 0x4C as U8, 0x4F as U8, 0x41 as U8, 0x44 as U8, 0x00 as U8, 0x01 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0xFF as U8, 0xFF as U8, 0x8A as U8, 0x8A as U8, 0x1A as U8, 0x05 as U8, 0xC4 as U8, 0x02 as U8, 0x47 as U8, 0x27 as U8, 0x67 as U8, 0x1A as U8, 0x21 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0xFF as U8, 0xFF as U8, 0x7D as U8, 0xD0 as U8, 0xC1 as U8, 0x09 as U8, 0x80 as U8, 0x30 as U8, 0x10 as U8, 0x45 as U8, 0xC1 as U8, 0xBB as U8, 0xBD as U8, 0x2C as U8, 0xE4 as U8, 0xAB as U8, 0x51 as U8, 0x53 as U8, 0x8F as U8, 0x8B as U8, 0xB2 as U8, 0x20 as U8, 0x11 as U8, 0xF4 as U8, 0x10 as U8, 0xEC as U8, 0x5E as U8, 0x2C as U8, 0xC0 as U8, 0x77 as U8, 0x9E as U8, 0xDB as U8, 0xF8 as U8, 0x53 as U8, 0x2D as U8, 0x25 as U8, 0xBB as U8, 0xB6 as U8, 0x55 as U8, 0x25 as U8, 0xCB as U8, 0xEE as U8, 0x23 as U8, 0x3C as U8, 0xEA as U8, 0x6E as U8, 0x2D as U8, 0xAA as U8, 0x9F as U8, 0xAD as U8, 0xF3 as U8, 0x4F as U8, 0x85 as U8, 0xDA as U8, 0xA3 as U8, 0x0E as U8, 0xA8 as U8, 0x23 as U8, 0x6A as U8, 0x46 as U8, 0x9D as U8, 0x50 as U8, 0x67 as U8, 0xD4 as U8, 0x05 as U8, 0xB5 as U8, 0x90 as U8, 0x0A as U8, 0xAF as U8, 0x84 as U8, 0x57 as U8, 0xC2 as U8, 0x2B as U8, 0xE1 as U8, 0x95 as U8, 0xF0 as U8, 0x4A as U8, 0xBF as U8, 0x57 as U8, 0x2F as U8]
+
+	let expected: List[U8] = []
+	expected.Push(0x00 as U8)
+	expected.Push(0xFF as U8)
+	for b in StringToBytes("STORED_BLOCK_PAYLOAD") {
+		expected.Push(b)
+	}
+	expected.Push(0x00 as U8)
+	expected.Push(0x01 as U8)
+	var i: I64 = 0
+	for i < 300 {
+		expected.Push(b'Z')
+		i += 1
+	}
+	i = 0
+	for i < 30 {
+		expected.Push(b'A')
+		expected.Push(b'B')
+		expected.Push(b'C')
+		i += 1
+	}
+	i = 0
+	for i < 16 {
+		let line = "dyn-" + Pad2Digits(i) + "-rfc1951-sliding-window\n"
+		for b in StringToBytes(line) {
+			expected.Push(b)
+		}
+		i += 1
+	}
+
+	let actual = MustDeflateDecompress(t, multiRaw)
+	t.Equal(actual.Len(), 894)
+	t.Assert(EqualBytes(actual, expected))
+}
+
+@Test
+fun TestRfc1952FullHeaderFlagsAndMultiMemberConcat(t: ^testing.Test) {
+	// Pre-computed RFC 1952 stream with FTEXT | FHCRC | FEXTRA | FNAME | FCOMMENT all enabled
+	let gzAllFlags: List[U8] = [0x1F as U8, 0x8B as U8, 0x08 as U8, 0x1F as U8, 0x00 as U8, 0xF1 as U8, 0x53 as U8, 0x65 as U8, 0x02 as U8, 0x03 as U8, 0x06 as U8, 0x00 as U8, 0x4C as U8, 0x4E as U8, 0x02 as U8, 0x00 as U8, 0x76 as U8, 0x31 as U8, 0x68 as U8, 0x65 as U8, 0x6C as U8, 0x6C as U8, 0x6F as U8, 0x2E as U8, 0x62 as U8, 0x69 as U8, 0x6E as U8, 0x00 as U8, 0x52 as U8, 0x46 as U8, 0x43 as U8, 0x20 as U8, 0x31 as U8, 0x39 as U8, 0x35 as U8, 0x32 as U8, 0x20 as U8, 0x66 as U8, 0x75 as U8, 0x6C as U8, 0x6C as U8, 0x20 as U8, 0x66 as U8, 0x6C as U8, 0x61 as U8, 0x67 as U8, 0x73 as U8, 0x20 as U8, 0x74 as U8, 0x65 as U8, 0x73 as U8, 0x74 as U8, 0x00 as U8, 0x56 as U8, 0x96 as U8, 0x63 as U8, 0xF0 as U8, 0xC9 as U8, 0xCC as U8, 0x63 as U8, 0x70 as U8, 0xAF as U8, 0xCA as U8, 0x2C as U8, 0xF8 as U8, 0xEF as U8, 0x94 as U8, 0x99 as U8, 0x97 as U8, 0x58 as U8, 0x54 as U8, 0xC9 as U8, 0x10 as U8, 0x90 as U8, 0x58 as U8, 0x99 as U8, 0x93 as U8, 0x9F as U8, 0x98 as U8, 0xA2 as U8, 0xF8 as U8, 0x9F as U8, 0x81 as U8, 0x4E as U8, 0x32 as U8, 0x00 as U8, 0xDB as U8, 0x8E as U8, 0x25 as U8, 0x78 as U8, 0x82 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8]
+
+	let unit: List[U8] = [0x00 as U8]
+	for b in StringToBytes("Lin") {
+		unit.Push(b)
+	}
+	unit.Push(0x00 as U8)
+	for b in StringToBytes("Gzip") {
+		unit.Push(b)
+	}
+	unit.Push(0xFF as U8)
+	for b in StringToBytes("Binary") {
+		unit.Push(b)
+	}
+	unit.Push(0x00 as U8)
+	for b in StringToBytes("Payload!") {
+		unit.Push(b)
+	}
+	unit.Push(0xFF as U8)
+
+	let expectedBin: List[U8] = []
+	var r: I64 = 0
+	for r < 5 {
+		for b in unit {
+			expectedBin.Push(b)
+		}
+		r += 1
+	}
+
+	match GzipDecompressWithMeta(gzAllFlags) {
+		.Ok(res) => {
+			t.Assert(EqualBytes(res.0, expectedBin))
+			t.Equal(res.1.filename, "hello.bin")
+			t.Equal(res.1.comment, "RFC 1952 full flags test")
+			t.Equal(res.1.mtime, 0x6553F100 as U32)
+			t.Equal(res.1.os, 3 as U8)
+		}
+		.Err(e) => t.Fail("GzipDecompressWithMeta failed on all-flags stream: " + e)
+	}
+
+	// Round-trip GzipCompressWithMeta & GzipReadHeader
+	let meta = GzipMetadata{
+		mtime: 1718000123 as U32
+		filename: "archive.tar"
+		comment: "Pure-Lin RFC 1952 metadata"
+		os: 3 as U8
+	}
+	let gzCustom = GzipCompressWithMeta(expectedBin, meta)
+	match GzipReadHeader(gzCustom) {
+		.Ok(hdr) => {
+			t.Equal(hdr.mtime, 1718000123 as U32)
+			t.Equal(hdr.filename, "archive.tar")
+			t.Equal(hdr.comment, "Pure-Lin RFC 1952 metadata")
+			t.Equal(hdr.os, 3 as U8)
+		}
+		.Err(e) => t.Fail("GzipReadHeader failed: " + e)
+	}
+	t.Assert(EqualBytes(MustGzipDecompress(t, gzCustom), expectedBin))
+
+	// Concatenated multi-member .gz stream per RFC 1952 §2.2 (3 members: text, empty stored, binary)
+	let m1 = GzipCompressString("First member\n")
+	let emptyPayload: List[U8] = []
+	let m2 = GzipCompressLevel(emptyPayload, 0)
+	let m3 = gzCustom
+
+	let multiGz: List[U8] = []
+	for b in m1 {
+		multiGz.Push(b)
+	}
+	for b in m2 {
+		multiGz.Push(b)
+	}
+	for b in m3 {
+		multiGz.Push(b)
+	}
+
+	let concatExpected: List[U8] = []
+	for b in StringToBytes("First member\n") {
+		concatExpected.Push(b)
+	}
+	for b in expectedBin {
+		concatExpected.Push(b)
+	}
+
+	let concatOut = MustGzipDecompress(t, multiGz)
+	t.Assert(EqualBytes(concatOut, concatExpected))
+}
+
+@Test
+fun TestCompressionLevelsEmptyBinaryAndRatios(t: ^testing.Test) {
+	// 1. Empty payload round-trip across all formats and levels
+	let empty: List[U8] = []
+	for lvl in [0, 1, 6, 9] {
+		let d = DeflateCompressLevel(empty, lvl)
+		t.Assert(EqualBytes(MustDeflateDecompress(t, d), empty))
+		let z = ZlibCompressLevel(empty, lvl)
+		t.Assert(EqualBytes(MustZlibDecompress(t, z), empty))
+		let g = GzipCompressLevel(empty, lvl)
+		t.Assert(EqualBytes(MustGzipDecompress(t, g), empty))
+	}
+	let gzEmptyStr = GzipCompressString("")
+	match GzipDecompressString(gzEmptyStr) {
+		.Ok(s) => t.Equal(s, "")
+		.Err(e) => t.Fail("GzipDecompressString empty failed: " + e)
+	}
+
+	// 2. Binary 0x00..0xFF payload round-trip across levels 0, 1, 3, 6, 9
+	let all256 = All256Bytes()
+	let bin1024: List[U8] = []
+	var rep: I64 = 0
+	for rep < 4 {
+		for b in all256 {
+			bin1024.Push(b)
+		}
+		rep += 1
+	}
+	for lvl in [-1, 0, 1, 3, 6, 9] {
+		let defBytes = DeflateCompressLevel(bin1024, lvl)
+		t.Assert(EqualBytes(MustDeflateDecompress(t, defBytes), bin1024))
+		let zlibBytes = ZlibCompressLevel(bin1024, lvl)
+		t.Assert(EqualBytes(MustZlibDecompress(t, zlibBytes), bin1024))
+		let gzBytes = GzipCompressLevel(bin1024, lvl)
+		t.Assert(EqualBytes(MustGzipDecompress(t, gzBytes), bin1024))
+	}
+
+	// 3. Repetitive text compression ratio (> 8x compression) & Dynamic Huffman block emission
+	let bigLog = BuildExpectedDynamicLogText() + BuildExpectedDynamicLogText() + BuildExpectedDynamicLogText()
+	let bigLogBytes = StringToBytes(bigLog)
+	let compDeflate = DeflateCompress(bigLogBytes)
+	t.Assert(compDeflate.Len() * 8 < bigLogBytes.Len())
+	// Confirm Dynamic Huffman (BTYPE=10) was selected by our optimal block encoder
+	t.Equal(compDeflate[0] as I64 >> 1 & 3, 2)
+	t.Assert(EqualBytes(MustDeflateDecompress(t, compDeflate), bigLogBytes))
+
+	let compZlib = ZlibCompress(bigLogBytes)
+	t.Assert(EqualBytes(MustZlibDecompress(t, compZlib), bigLogBytes))
+
+	let compGzStr = GzipCompressString(bigLog)
+	match GzipDecompressString(compGzStr) {
+		.Ok(s) => t.Equal(s, bigLog)
+		.Err(e) => t.Fail("GzipDecompressString failed: " + e)
+	}
+
+	// 4. Incompressible pseudo-random stream selects Stored block without runaway expansion
+	let prng: List[U8] = []
+	var state: U64 = 0x9E3779B97F4A7C15 as U64
+	var idx: I64 = 0
+	for idx < 2048 {
+		state = state ^ state << 13 as U64
+		state = state ^ state >> 7 as U64
+		state = state ^ state << 17 as U64
+		prng.Push((state & 0xFF as U64) as U8)
+		idx += 1
+	}
+	let compPrng = DeflateCompress(prng)
+	t.Assert(compPrng.Len() <= prng.Len() + 5)
+	t.Assert(EqualBytes(MustDeflateDecompress(t, compPrng), prng))
+}
+
+@Test
+fun TestLargeMultiBlockPayloadsOver65KB(t: ^testing.Test) {
+	// Build a 140,000-byte (> 2 * 65535) mixed binary & repetitive payload exercising:
+	// - multiple 65535-byte stored blocks at level 0
+	// - multiple compressed blocks at level 6, max length 258 matches, and 32KB sliding window distances
+	let large: List[U8] = []
+	var i: I64 = 0
+	for i < 140000 {
+		let mod = i % 512
+		if mod < 260 {
+			// Long run > 258 bytes to trigger MAX_MATCH = 258 length code 285
+			large.Push(b'X')
+		} else {
+			large.Push((i * 37 + (i >> 8) & 0xFF) as U8)
+		}
+		i += 1
+	}
+	t.Equal(large.Len(), 140000)
+
+	// Level 0: multi-block stored DEFLATE (3 stored blocks: 65535 + 65535 + 8930)
+	let stored = DeflateCompressLevel(large, 0)
+	t.Equal(stored.Len(), 140000 + 15)
+	t.Assert(EqualBytes(MustDeflateDecompress(t, stored), large))
+
+	// Level 6: multi-block compressed DEFLATE, zlib, and gzip
+	let compressed = DeflateCompress(large)
+	t.Assert(compressed.Len() < 60000)
+	t.Assert(EqualBytes(MustDeflateDecompress(t, compressed), large))
+
+	let zLarge = ZlibCompress(large)
+	t.Assert(EqualBytes(MustZlibDecompress(t, zLarge), large))
+
+	let gLarge = GzipCompress(large)
+	t.Assert(EqualBytes(MustGzipDecompress(t, gLarge), large))
+}
+
+@Test
+fun TestDeflateErrorRejection(t: ^testing.Test) {
+	let empty: List[U8] = []
+	AssertIsErr(t, DeflateDecompress(empty), "empty deflate stream")
+
+	// BTYPE = 11 (reserved): BFINAL=1, BTYPE=3 -> low 3 bits 0b111 = 0x07
+	AssertIsErr(t, DeflateDecompress([0x07 as U8]), "reserved BTYPE=11")
+
+	// Corrupted NLEN in stored block
+	let badNlen: List[U8] = [0x01 as U8, 0x02 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, b'a', b'b']
+	AssertIsErr(t, DeflateDecompress(badNlen), "invalid stored block NLEN")
+
+	// Truncated stored block header & truncated stored block payload
+	AssertIsErr(t, DeflateDecompress([0x01 as U8, 0x02 as U8, 0x00 as U8]), "truncated stored header")
+	let truncStored: List[U8] = [0x01 as U8, 0x04 as U8, 0x00 as U8, 0xFB as U8, 0xFF as U8, b'a', b'b']
+	AssertIsErr(t, DeflateDecompress(truncStored), "truncated stored payload")
+
+	// Back-reference before start of output buffer in Fixed Huffman:
+	// BFINAL=1 (1), BTYPE=01 (01), sym=257 (length 3, Fixed 7-bit code 0000001 -> reversed 1000000),
+	// dist=0 (dist 1, Fixed 5-bit code 00000 -> reversed 00000), EOB=256 (0000000)
+	// Bits: 1, 1,0, 0,0,0,0,0,0,1, 0,0,0,0,0, 0,0,0,0,0,0,0
+	// Byte 0: bits 0..7 = 0b00000_01_1 = 0x03; wait: sym 257 MSB-first is 0,0,0,0,0,0,1 -> bit 3..8 are 0, bit 9 is 1!
+	// Byte 0 = 0x03 (bits 0,1 set), Byte 1 = bit 1 set (bit 9 overall) = 0x02, Byte 2 = 0x00
+	let badBackref: List[U8] = [0x03 as U8, 0x02 as U8, 0x00 as U8]
+	AssertIsErr(t, DeflateDecompress(badBackref), "back-reference before start of buffer")
+
+	// Reserved literal/length symbol 286 in Fixed Huffman:
+	// sym 286 has 8-bit MSB-first code 11000110 (0xC6) -> stream bits: 1,1,0,0,0,1,1,0 -> reversed byte = 0b01100011 = 0x63
+	// Pack after 3-bit header 0b011: (0x63 << 3) | 0x03 = 0x31B -> Byte 0 = 0x1B, Byte 1 = 0x03
+	let reservedLitSym: List[U8] = [0x1B as U8, 0x03 as U8]
+	AssertIsErr(t, DeflateDecompress(reservedLitSym), "reserved lit/len symbol 286")
+
+	// Oversubscribed Dynamic Huffman code-length tree:
+	// BFINAL=1, BTYPE=10 (low 3 bits = 0b101 = 5), HLIT=0 (5 bits), HDIST=0 (5 bits), HCLEN=0 (4 bits -> 4 code lengths),
+	// followed by three 3-bit code lengths equal to 1 (0b001, 0b001, 0b001) + 0b000 -> three length-1 codes oversubscribes binary tree!
+	var w = BitWriter.New()
+	w.WriteBits(1, 1)
+	w.WriteBits(2, 2)
+	w.WriteBits(0, 5)
+	w.WriteBits(0, 5)
+	w.WriteBits(0, 4)
+	w.WriteBits(1, 3)
+	w.WriteBits(1, 3)
+	w.WriteBits(1, 3)
+	w.WriteBits(0, 3)
+	w.FlushToByte()
+	AssertIsErr(t, DeflateDecompress(w.out), "oversubscribed dynamic Huffman tree")
+
+	// Truncated compressed stream (valid non-empty compressed stream missing final bytes)
+	let validComp = DeflateCompress(StringToBytes("Hello RFC 1951 truncation test!"))
+	let truncComp: List[U8] = []
+	var i: I64 = 0
+	for i < validComp.Len() - 2 {
+		truncComp.Push(validComp[i])
+		i += 1
+	}
+	AssertIsErr(t, DeflateDecompress(truncComp), "truncated deflate stream")
+}
+
+@Test
+fun TestZlibAndGzipValidationErrors(t: ^testing.Test) {
+	let payload = StringToBytes("Integrity verification payload for RFC 1950 and RFC 1952")
+
+	// --- RFC 1950 zlib error checks ---
+	AssertIsErr(t, ZlibDecompress([0x78 as U8, 0x9C as U8, 0x03 as U8]), "short zlib stream")
+
+	let validZlib = ZlibCompress(payload)
+	let badFcheck = CloneByteList(validZlib)
+	badFcheck.Set(1, (badFcheck[1] as I64 ^ 1) as U8)
+	AssertIsErr(t, ZlibDecompress(badFcheck), "zlib CMF/FLG mod-31 mismatch")
+
+	// CM != 8 (set CM=9, CINFO=7 -> CMF=0x79; 0x79*256 = 30976; 30976 % 31 = 7 -> FLG = 24 = 0x18)
+	let badZlibCm = CloneByteList(validZlib)
+	badZlibCm.Set(0, 0x79 as U8)
+	badZlibCm.Set(1, 0x18 as U8)
+	AssertIsErr(t, ZlibDecompress(badZlibCm), "zlib CM != 8")
+
+	// CINFO > 7 (CINFO=8, CM=8 -> CMF=0x88; 0x88*256 = 34816; 34816 % 31 = 3 -> FLG = 28 = 0x1C)
+	let badZlibCinfo = CloneByteList(validZlib)
+	badZlibCinfo.Set(0, 0x88 as U8)
+	badZlibCinfo.Set(1, 0x1C as U8)
+	AssertIsErr(t, ZlibDecompress(badZlibCinfo), "zlib CINFO > 7")
+
+	// FDICT = 1 (CMF=0x78, FDICT bit 0x20 -> base 0x7820 = 30752; 30752 % 31 = 0 -> FLG = 0x20)
+	let fdictZlib = CloneByteList(validZlib)
+	fdictZlib.Set(0, 0x78 as U8)
+	fdictZlib.Set(1, 0x20 as U8)
+	AssertIsErr(t, ZlibDecompress(fdictZlib), "zlib FDICT=1")
+
+	// Corrupted Adler-32 trailer
+	let badAdler = CloneByteList(validZlib)
+	let lastZ = badAdler.Len() - 1
+	badAdler.Set(lastZ, (badAdler[lastZ] as I64 ^ 0xFF) as U8)
+	AssertIsErr(t, ZlibDecompress(badAdler), "corrupted zlib Adler-32")
+
+	// Trailing extra byte after valid zlib stream
+	let trailingZlib = CloneByteList(validZlib)
+	trailingZlib.Push(0x00 as U8)
+	AssertIsErr(t, ZlibDecompress(trailingZlib), "trailing byte after zlib")
+
+	// --- RFC 1952 gzip error checks ---
+	AssertIsErr(t, GzipDecompress([0x1F as U8, 0x8B as U8, 0x08 as U8]), "short gzip stream")
+
+	let validGz = GzipCompressWithMeta(payload, GzipMetadata{ filename: "test.txt"; comment: "ok" })
+
+	let badMagic = CloneByteList(validGz)
+	badMagic.Set(0, 0x1E as U8)
+	AssertIsErr(t, GzipDecompress(badMagic), "invalid gzip magic")
+
+	let badGzCm = CloneByteList(validGz)
+	badGzCm.Set(2, 9 as U8)
+	AssertIsErr(t, GzipDecompress(badGzCm), "invalid gzip CM")
+
+	let badReservedFlg = CloneByteList(validGz)
+	badReservedFlg.Set(3, (badReservedFlg[3] as I64 | 0x20) as U8)
+	AssertIsErr(t, GzipDecompress(badReservedFlg), "reserved gzip FLG bit")
+
+	// Corrupted CRC-32 in 8-byte trailer (bytes [len-8 .. len-5])
+	let badCrc = CloneByteList(validGz)
+	let crcPos = badCrc.Len() - 8
+	badCrc.Set(crcPos, (badCrc[crcPos] as I64 ^ 0x01) as U8)
+	AssertIsErr(t, GzipDecompress(badCrc), "corrupted gzip CRC-32")
+
+	// Corrupted ISIZE in 8-byte trailer (bytes [len-4 .. len-1])
+	let badISize = CloneByteList(validGz)
+	let isizePos = badISize.Len() - 4
+	badISize.Set(isizePos, (badISize[isizePos] as I64 ^ 0x01) as U8)
+	AssertIsErr(t, GzipDecompress(badISize), "corrupted gzip ISIZE")
+
+	// Corrupted FHCRC header CRC16
+	let badFhcrc: List[U8] = [0x1F as U8, 0x8B as U8, 0x08 as U8, 0x02 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0xFF as U8, 0xDE as U8, 0xAD as U8, 0x03 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8]
+	// wrong CRC16
+	AssertIsErr(t, GzipDecompress(badFhcrc), "corrupted gzip FHCRC")
+
+	// Trailing non-gzip garbage after valid gzip stream
+	let trailingGz = CloneByteList(validGz)
+	trailingGz.Push(0x42 as U8)
+	AssertIsErr(t, GzipDecompress(trailingGz), "trailing garbage after gzip stream")
+
+	// Truncated FEXTRA, unterminated FNAME, unterminated FCOMMENT
+	let truncFextra: List[U8] = [0x1F as U8, 0x8B as U8, 0x08 as U8, 0x04 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0xFF as U8, 0x10 as U8, 0x00 as U8, 0x41 as U8, 0x42 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8]
+	AssertIsErr(t, GzipDecompress(truncFextra), "truncated gzip FEXTRA")
+
+	let untermFname: List[U8] = [0x1F as U8, 0x8B as U8, 0x08 as U8, 0x08 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0xFF as U8, b'f', b'o', b'o', b'.', b't', b'x', b't', b'!']
+	AssertIsErr(t, GzipDecompress(untermFname), "unterminated gzip FNAME")
+
+	let untermFcomment: List[U8] = [0x1F as U8, 0x8B as U8, 0x08 as U8, 0x10 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0xFF as U8, b'n', b'o', b'-', b'n', b'u', b'l', b'-', b'e', b'n', b'd']
+	AssertIsErr(t, GzipDecompress(untermFcomment), "unterminated gzip FCOMMENT")
+}
+
+@Test
+fun TestExactBitVectorsFibonacciLengthLimitAndWindowBoundary(t: ^testing.Test) {
+	// 1. Exact bit-for-bit match against C zlib for empty and single-byte Fixed/Stored blocks
+	let empty: List[U8] = []
+	t.Assert(EqualBytes(DeflateCompress(empty), [0x03 as U8, 0x00 as U8]))
+	t.Assert(EqualBytes(DeflateCompressLevel(empty, 0), [0x01 as U8, 0x00 as U8, 0x00 as U8, 0xFF as U8, 0xFF as U8]))
+	t.Assert(EqualBytes(DeflateCompress(StringToBytes("A")), [0x73 as U8, 0x04 as U8, 0x00 as U8]))
+
+	// 2. Fibonacci symbol frequencies across 20 distinct bytes so unconstrained Huffman depth = 19 > 15,
+	// exercising length-limited (<= 15 bits) Kraft-overflow adjustment in BuildLimitedCodeLengths.
+	// Interleave bytes without 3-byte repeats by separating with changing pair tags.
+	let fibPayload: List[U8] = []
+	var fPrev: I64 = 1
+	var fCur: I64 = 1
+	var symIdx: I64 = 0
+	for symIdx < 18 {
+		let ch = (b'a' as I64 + symIdx) as U8
+		var k: I64 = 0
+		for k < fCur {
+			fibPayload.Push(ch)
+			fibPayload.Push((k * 7 + symIdx & 0x3F) as U8)
+			k += 1
+		}
+		let fNext = fPrev + fCur
+		fPrev = fCur
+		fCur = fNext
+		symIdx += 1
+	}
+	let fibGz = GzipCompressLevel(fibPayload, 9)
+	t.Assert(EqualBytes(MustGzipDecompress(t, fibGz), fibPayload))
+
+	// 3. Exact 32768-byte maximum sliding window distance boundary (and 32769 out-of-window safety)
+	let winPayload: List[U8] = []
+	let marker = StringToBytes("WINDOW_BOUNDARY_32768_MARKER_TOKEN!")
+	for b in marker {
+		winPayload.Push(b)
+	}
+	// Pad until total length == 32768 so a copy of marker right at index 32768 has exact distance 32768!
+	var p: I64 = winPayload.Len()
+	for p < 32768 {
+		winPayload.Push(((p * 73 ^ p >> 6) & 0xFF) as U8)
+		p += 1
+	}
+	for b in marker {
+		winPayload.Push(b)
+	}
+	// Also append another marker 1 byte beyond 32768 relative to a unique prefix
+	winPayload.Push(0xFE as U8)
+	for b in marker {
+		winPayload.Push(b)
+	}
+	let winDef = DeflateCompress(winPayload)
+	t.Assert(EqualBytes(MustDeflateDecompress(t, winDef), winPayload))
+}
+
+@Test
+fun TestDynamicHuffmanAndDistanceMalformedEdgeCases(t: ^testing.Test) {
+	// 1. Dynamic Huffman block with HLIT = 287 (5-bit value 30 -> 257 + 30 = 287 > 286, invalid per RFC 1951 §3.2.7)
+	var w1 = BitWriter.New()
+	w1.WriteBits(1, 1)
+	w1.WriteBits(2, 2)
+	w1.WriteBits(30, 5)
+	w1.WriteBits(0, 5)
+	w1.WriteBits(0, 4)
+	w1.FlushToByte()
+	AssertIsErr(t, DeflateDecompress(w1.out), "HLIT > 286")
+
+	// 2. Dynamic Huffman block where first decoded code-length symbol is 16 (repeat previous with no previous length)
+	// CL_ORDER = [16, 17, 18, 0, ...]. Give symbol 16 length 1, symbol 17 length 1 (complete tree!), HCLEN = 4 (0).
+	// Canonical codes for clLengths (sym 16 len 1 -> code 0, sym 17 len 1 -> code 1).
+	// Next bit = 0 decodes symbol 16 immediately at allLengths.Len() == 0!
+	var w2 = BitWriter.New()
+	w2.WriteBits(1, 1)
+	w2.WriteBits(2, 2)
+	w2.WriteBits(0, 5)
+	w2.WriteBits(0, 5)
+	w2.WriteBits(0, 4)
+	w2.WriteBits(1, 3) // CL_ORDER[0] = 16 -> len 1
+	w2.WriteBits(1, 3) // CL_ORDER[1] = 17 -> len 1
+	w2.WriteBits(0, 3)
+	w2.WriteBits(0, 3)
+	w2.WriteBits(0, 1) // symbol 16 at index 0!
+	w2.WriteBits(0, 2) // repeat count extra bits
+	w2.FlushToByte()
+	AssertIsErr(t, DeflateDecompress(w2.out), "repeat symbol 16 with no previous length")
+
+	// 3. Dynamic Huffman block where symbol 18 (zero repeat 11..138) overflows HLIT + HDIST (258)
+	// Give symbol 18 length 1 (code 0), symbol 0 length 1 (code 1): CL_ORDER[2]=18, CL_ORDER[3]=0.
+	// Emit symbol 18 three times with extra=127 (138 zeros * 3 = 414 > 258)!
+	var w3 = BitWriter.New()
+	w3.WriteBits(1, 1)
+	w3.WriteBits(2, 2)
+	w3.WriteBits(0, 5)
+	w3.WriteBits(0, 5)
+	w3.WriteBits(0, 4)
+	w3.WriteBits(0, 3) // 16 -> 0
+	w3.WriteBits(0, 3) // 17 -> 0
+	w3.WriteBits(1, 3) // 18 -> 1 (sym 18 > sym 0, so sym 0 gets code 0, sym 18 gets code 1!)
+	w3.WriteBits(1, 3) // 0  -> 1
+	// Emit sym 18 (code 1) + 7 bits 127 (138 zeros), three times -> 414 > 258
+	w3.WriteBits(1, 1)
+	w3.WriteBits(127, 7)
+	w3.WriteBits(1, 1)
+	w3.WriteBits(127, 7)
+	w3.WriteBits(1, 1)
+	w3.WriteBits(127, 7)
+	w3.FlushToByte()
+	AssertIsErr(t, DeflateDecompress(w3.out), "symbol 18 zero-repeat overflow")
+
+	// 4. Fixed Huffman block emitting literal 'A', then length=3 (sym 257), then reserved distance symbol 30 (5-bit MSB-first 11110 -> reversed 01111 = 15)
+	let fixedLitLengths = FixedLitLenLengths()
+	let fixedLitRev = BuildCanonicalReversedCodes(fixedLitLengths)
+	var w4 = BitWriter.New()
+	w4.WriteBits(1, 1)
+	w4.WriteBits(1, 2)
+	w4.WriteBits(fixedLitRev[65], fixedLitLengths[65]) // 'A' so output buffer is non-empty
+	w4.WriteBits(fixedLitRev[257], fixedLitLengths[257]) // length 3 (0 extra bits)
+	w4.WriteBits(BitReverse(30, 5), 5) // reserved distance symbol 30!
+	w4.WriteBits(fixedLitRev[256], fixedLitLengths[256])
+	w4.FlushToByte()
+	AssertIsErr(t, DeflateDecompress(w4.out), "reserved distance symbol 30")
+}

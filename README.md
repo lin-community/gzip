@@ -1,0 +1,69 @@
+# gzip
+
+Pure-Lin RFC 1951 DEFLATE, RFC 1950 `zlib`, and RFC 1952 `gzip` compression and decompression library for the [Lin](https://github.com/linlang-dev/lin) programming language.
+
+## Features
+
+- **Table-Driven Binary Checksums (`List[U8]`)**: Fast 256-entry IEEE 802.3 `Crc32` / `Crc32Bytes` and RFC 1950 `Adler32` / `Adler32Bytes` (modulo `65521`) operating directly on raw `List[U8]` slices (`0x00..0xFF` safe).
+- **RFC 1951 DEFLATE Decompressor (`DeflateDecompress`)**: LSB-first bit reader supporting all three block types (`BTYPE=00` stored blocks with `LEN`/`NLEN` one's-complement verification, `BTYPE=01` fixed Huffman codes, and `BTYPE=10` dynamic Huffman codes with RLE `16`/`17`/`18` and canonical table decoding), 32 KiB sliding window, overlapping RLE back-references (`dist < len`), and strict malformed-bitstream rejection.
+- **RFC 1951 DEFLATE Compressor (`DeflateCompress`, `DeflateCompressLevel`)**: Level `0` stored-block emitter (`<= 65535` bytes/block) and levels `1..9` hash-chain LZ77 match finder (`3..258` length, `1..32768` distance, lazy matching) with optimal per-block Stored / Fixed Huffman / length-limited Dynamic Huffman selection interoperable with C `zlib` and `gunzip`.
+- **RFC 1950 `zlib` Wrapper (`ZlibCompress`, `ZlibDecompress`)**: `CMF`/`FLG` modulo-31 header check, `CM=8` & `CINFO<=7` validation, `FDICT` rejection, and big-endian Adler-32 verification.
+- **RFC 1952 `gzip` Wrapper (`GzipCompress`, `GzipCompressWithMeta`, `GzipDecompress`, `GzipDecompressWithMeta`, `GzipReadHeader`)**: Full support for `GzipMetadata` (`mtime`, `filename`, `comment`, `os`), `FTEXT`/`FHCRC`/`FEXTRA`/`FNAME`/`FCOMMENT` header flags, concatenated multi-member `.gz` streams (RFC 1952 §2.2), little-endian CRC-32 and `ISIZE` (`mod 2^32`) verification, plus `GzipCompressString` and `GzipDecompressString` helpers.
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/gzip" = "0.1.0"
+```
+
+```bash
+lin fetch
+```
+
+## Usage
+
+```lin
+import gzip
+
+pub fun Main() -> I64 {
+	// 1. Compress and decompress a UTF-8 string as an RFC 1952 .gz stream
+	let gzBytes = gzip.GzipCompressString("Hello from pure-Lin RFC 1952 gzip!\n")
+	let text = match gzip.GzipDecompressString(gzBytes) {
+		.Ok(s) => s
+		.Err(_) => return 1
+	}
+	Print(text)
+
+	// 2. Binary payload with RFC 1952 header metadata (FNAME, FCOMMENT, MTIME, OS)
+	let raw: List[U8] = [0x00 as U8, 0x89 as U8, 0x50 as U8, 0x4E as U8, 0x47 as U8, 0xFF as U8]
+	let meta = gzip.GzipMetadata{
+		mtime: 1700000000 as U32
+		filename: "header.bin"
+		comment: "PNG magic bytes"
+		os: 3 as U8
+	}
+	let gzWithMeta = gzip.GzipCompressWithMeta(raw, meta)
+	match gzip.GzipDecompressWithMeta(gzWithMeta) {
+		.Ok(res) => {
+			Println("Decoded ${res.1.filename} (${res.0.Len()} bytes, CRC32=${gzip.Crc32(res.0)})")
+		}
+		.Err(_) => return 1
+	}
+
+	// 3. Raw RFC 1951 DEFLATE and RFC 1950 zlib round-trips
+	let zStream = gzip.ZlibCompress(raw)
+	if let .Err(_) = gzip.ZlibDecompress(zStream) {
+		return 1
+	}
+	let defStream = gzip.DeflateCompressLevel(raw, 6)
+	if let .Err(_) = gzip.DeflateDecompress(defStream) {
+		return 1
+	}
+	0
+}
+```
+
+## License
+
+Apache-2.0

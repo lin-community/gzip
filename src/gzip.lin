@@ -1,0 +1,1624 @@
+//! Pure-Lin RFC 1951 DEFLATE, RFC 1950 zlib, and RFC 1952 gzip compression and decompression library.
+
+const MOD_ADLER: U64 = 65521 as U64
+const ADLER_NMAX: I64 = 5552
+
+const WINDOW_SIZE: I64 = 32768
+const WINDOW_MASK: I64 = 32767
+const HASH_SIZE: I64 = 32768
+const HASH_MASK: I64 = 32767
+const MIN_MATCH: I64 = 3
+const MAX_MATCH: I64 = 258
+const MAX_STORED_BLOCK: I64 = 65535
+const COMPRESS_BLOCK_SIZE: I64 = 65535
+
+const GZIP_ID1: U8 = 0x1F as U8
+const GZIP_ID2: U8 = 0x8B as U8
+const GZIP_CM_DEFLATE: U8 = 8 as U8
+
+const FTEXT: I64 = 0x01
+const FHCRC: I64 = 0x02
+const FEXTRA: I64 = 0x04
+const FNAME: I64 = 0x08
+const FCOMMENT: I64 = 0x10
+const FRESERVED: I64 = 0xE0
+
+/// Optional RFC 1952 header metadata for gzip streams.
+pub struct GzipMetadata {
+	pub mtime: U32 = 0 as U32
+	pub filename: String = ""
+	pub comment: String = ""
+	pub os: U8 = 255 as U8
+}
+
+/// Converts the raw bytes of `s` into a `List[U8]`.
+pub fun StringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+/// Builds a `String` from raw `bytes`.
+pub fun BytesToString(bytes: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	for b in bytes {
+		sb.AppendByte(b)
+	}
+	sb.Build()
+}
+
+/// Returns `true` if `a` and `b` have identical length and byte contents.
+pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+fun BuildCrc32Table() -> List[U32] {
+	let table: List[U32] = []
+	var i: I64 = 0
+	for i < 256 {
+		var c: U32 = i as U32
+		var k: I64 = 0
+		for k < 8 {
+			if c & 1 as U32 != 0 as U32 {
+				c = c >> 1 ^ 0xEDB88320 as U32
+			} else {
+				c = c >> 1
+			}
+			k += 1
+		}
+		table.Push(c)
+		i += 1
+	}
+	table
+}
+
+fun Crc32RangeWithTable(data: List[U8], start: I64, endExclusive: I64, table: List[U32]) -> U32 {
+	var crc: U32 = 0xFFFFFFFF as U32
+	var i = start
+	for i < endExclusive {
+		let idx = ((crc ^ data[i] as U32) & 0xFF as U32) as I64
+		crc = crc >> 8 ^ table[idx]
+		i += 1
+	}
+	crc ^ 0xFFFFFFFF as U32
+}
+
+/// Computes the table-driven IEEE 802.3 CRC-32 checksum over raw `data` bytes.
+pub fun Crc32(data: List[U8]) -> U32 {
+	let table = BuildCrc32Table()
+	Crc32RangeWithTable(data, 0, data.Len(), table)
+}
+
+/// Computes the table-driven IEEE 802.3 CRC-32 checksum over raw `data` bytes.
+pub fun Crc32Bytes(data: List[U8]) -> U32 {
+	Crc32(data)
+}
+
+/// Computes the RFC 1950 Adler-32 checksum (modulo 65521) over raw `data` bytes.
+pub fun Adler32(data: List[U8]) -> U32 {
+	var s1: U64 = 1 as U64
+	var s2: U64 = 0 as U64
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		var chunkEnd = i + ADLER_NMAX
+		if chunkEnd > n {
+			chunkEnd = n
+		}
+		for i < chunkEnd {
+			s1 += data[i] as U64
+			s2 += s1
+			i += 1
+		}
+		s1 = s1 % MOD_ADLER
+		s2 = s2 % MOD_ADLER
+	}
+	((s2 << 16 as U64 | s1) & 0xFFFFFFFF as U64) as U32
+}
+
+/// Computes the RFC 1950 Adler-32 checksum (modulo 65521) over raw `data` bytes.
+pub fun Adler32Bytes(data: List[U8]) -> U32 {
+	Adler32(data)
+}
+
+fun LenBaseTable() -> List[I64] {
+	[3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+}
+
+fun LenExtraTable() -> List[I64] {
+	[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+}
+
+fun DistBaseTable() -> List[I64] {
+	[1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+}
+
+fun DistExtraTable() -> List[I64] {
+	[0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+}
+
+fun CodeLengthOrder() -> List[I64] {
+	[16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+}
+
+fun FixedLitLenLengths() -> List[I64] {
+	let lens: List[I64] = []
+	var i: I64 = 0
+	for i < 144 {
+		lens.Push(8)
+		i += 1
+	}
+	for i < 256 {
+		lens.Push(9)
+		i += 1
+	}
+	for i < 280 {
+		lens.Push(7)
+		i += 1
+	}
+	for i < 288 {
+		lens.Push(8)
+		i += 1
+	}
+	lens
+}
+
+fun FixedDistLengths() -> List[I64] {
+	let lens: List[I64] = []
+	var i: I64 = 0
+	for i < 32 {
+		lens.Push(5)
+		i += 1
+	}
+	lens
+}
+
+fun BitReverse(code: I64, width: I64) -> I64 {
+	var v = code
+	var rev: I64 = 0
+	var i: I64 = 0
+	for i < width {
+		rev = rev << 1 | v & 1
+		v = v >> 1
+		i += 1
+	}
+	rev
+}
+
+struct HuffmanDecoder {
+	maxBits: I64
+	table: List[I64]
+}
+
+fun BuildHuffmanDecoder(lengths: List[I64], allowEmpty: Bool) -> HuffmanDecoder ! String {
+	let blCount: List[I64] = []
+	var b: I64 = 0
+	for b <= 15 {
+		blCount.Push(0)
+		b += 1
+	}
+
+	var totalUsed: I64 = 0
+	var maxBits: I64 = 0
+	var i: I64 = 0
+	for i < lengths.Len() {
+		let len = lengths[i]
+		if len < 0 || len > 15 { return .Err("gzip: Huffman code length out of range") }
+		if len > 0 {
+			blCount.Set(len, blCount[len] + 1)
+			totalUsed += 1
+			if len > maxBits {
+				maxBits = len
+			}
+		}
+		i += 1
+	}
+
+	if totalUsed == 0 {
+		if allowEmpty {
+			let emptyTable: List[I64] = []
+			return .Ok(HuffmanDecoder{ maxBits: 0; table: emptyTable })
+		}
+		return .Err("gzip: empty Huffman tree")
+	}
+
+	var left: I64 = 1
+	var bits: I64 = 1
+	for bits <= maxBits {
+		left = (left << 1) - blCount[bits]
+		if left < 0 { return .Err("gzip: oversubscribed Huffman tree") }
+		bits += 1
+	}
+	if left > 0 && totalUsed != 1 { return .Err("gzip: incomplete Huffman tree") }
+
+	let nextCode: List[I64] = []
+	b = 0
+	for b <= 15 {
+		nextCode.Push(0)
+		b += 1
+	}
+	var code: I64 = 0
+	bits = 1
+	for bits <= 15 {
+		code = code + blCount[bits - 1] << 1
+		nextCode.Set(bits, code)
+		bits += 1
+	}
+
+	let tableSize = 1 << maxBits
+	let table: List[I64] = []
+	var t: I64 = 0
+	for t < tableSize {
+		table.Push(-1)
+		t += 1
+	}
+
+	var sym: I64 = 0
+	for sym < lengths.Len() {
+		let len = lengths[sym]
+		if len > 0 {
+			let c = nextCode[len]
+			nextCode.Set(len, c + 1)
+			let rev = BitReverse(c, len)
+			let entry = sym << 5 | len
+			let step = 1 << len
+			var idx = rev
+			for idx < tableSize {
+				table.Set(idx, entry)
+				idx += step
+			}
+		}
+		sym += 1
+	}
+
+	.Ok(HuffmanDecoder{ maxBits: maxBits; table: table })
+}
+
+fun BuildCanonicalReversedCodes(lengths: List[I64]) -> List[I64] {
+	let blCount: List[I64] = []
+	var b: I64 = 0
+	for b <= 15 {
+		blCount.Push(0)
+		b += 1
+	}
+	var i: I64 = 0
+	for i < lengths.Len() {
+		let len = lengths[i]
+		if len > 0 {
+			blCount.Set(len, blCount[len] + 1)
+		}
+		i += 1
+	}
+
+	let nextCode: List[I64] = []
+	b = 0
+	for b <= 15 {
+		nextCode.Push(0)
+		b += 1
+	}
+	var code: I64 = 0
+	var bits: I64 = 1
+	for bits <= 15 {
+		code = code + blCount[bits - 1] << 1
+		nextCode.Set(bits, code)
+		bits += 1
+	}
+
+	let revCodes: List[I64] = []
+	i = 0
+	for i < lengths.Len() {
+		let len = lengths[i]
+		if len > 0 {
+			let c = nextCode[len]
+			nextCode.Set(len, c + 1)
+			revCodes.Push(BitReverse(c, len))
+		} else {
+			revCodes.Push(0)
+		}
+		i += 1
+	}
+	revCodes
+}
+
+struct BitReader {
+	data: List[U8]
+	bytePos: I64
+	bitBuf: U64
+	bitCount: I64
+}
+
+def BitReader {
+	fun New(data: List[U8], startOffset: I64) -> BitReader {
+		BitReader{
+			data: data
+			bytePos: startOffset
+			bitBuf: 0 as U64
+			bitCount: 0
+		}
+	}
+
+	fun FillBits(var self) {
+		for self.bitCount <= 48 && self.bytePos < self.data.Len() {
+			self.bitBuf = self.bitBuf | self.data[self.bytePos] as U64 << self.bitCount as U64
+			self.bytePos += 1
+			self.bitCount += 8
+		}
+	}
+
+	fun ReadBits(var self, n: I64) -> I64 ! String {
+		if n == 0 { return .Ok(0) }
+		self.FillBits()
+		if self.bitCount < n {
+			return .Err("gzip: unexpected end of deflate bitstream")
+		}
+		let mask: U64 = (1 as U64 << n as U64) - 1 as U64
+		let val = (self.bitBuf & mask) as I64
+		self.bitBuf = self.bitBuf >> n as U64
+		self.bitCount -= n
+		.Ok(val)
+	}
+
+	fun DecodeHuffman(var self, dec: HuffmanDecoder) -> I64 ! String {
+		if dec.maxBits == 0 { return .Err("gzip: Huffman decode on empty code table") }
+		self.FillBits()
+		if self.bitCount == 0 {
+			return .Err("gzip: unexpected end of deflate bitstream")
+		}
+		let mask: U64 = (1 as U64 << dec.maxBits as U64) - 1 as U64
+		let idx = (self.bitBuf & mask) as I64
+		let entry = dec.table[idx]
+		if entry < 0 { return .Err("gzip: invalid Huffman code in deflate stream") }
+		let sym = entry >> 5
+		let codeLen = entry & 31
+		if codeLen > self.bitCount {
+			return .Err("gzip: truncated Huffman code at end of stream")
+		}
+		self.bitBuf = self.bitBuf >> codeLen as U64
+		self.bitCount -= codeLen
+		.Ok(sym)
+	}
+
+	fun AlignToByte(var self) {
+		let rem = self.bitCount % 8
+		if rem > 0 {
+			self.bitBuf = self.bitBuf >> rem as U64
+			self.bitCount -= rem
+		}
+		let unreadBytes = self.bitCount / 8
+		self.bytePos -= unreadBytes
+		self.bitBuf = 0 as U64
+		self.bitCount = 0
+	}
+
+	fun ReadAlignedU16LE(var self) -> I64 ! String {
+		if self.bytePos + 2 > self.data.Len() {
+			return .Err("gzip: truncated 16-bit field in deflate stream")
+		}
+		let lo = self.data[self.bytePos] as I64
+		let hi = self.data[self.bytePos + 1] as I64
+		self.bytePos += 2
+		.Ok(lo | hi << 8)
+	}
+
+	fun DecodeCompressedBlock(var self, litLenDec: HuffmanDecoder, distDec: HuffmanDecoder, lenBase: List[I64], lenExtra: List[I64], distBase: List[I64], distExtra: List[I64], out: List[U8]) -> Unit ! String {
+		for true {
+			let sym = try self.DecodeHuffman(litLenDec)
+			if sym < 256 {
+				out.Push(sym as U8)
+			} else if sym == 256 {
+				return .Ok(.())
+			} else if sym <= 285 {
+				let lenIdx = sym - 257
+				let extraBits = lenExtra[lenIdx]
+				let extraVal = try self.ReadBits(extraBits)
+				let length = lenBase[lenIdx] + extraVal
+
+				let distSym = try self.DecodeHuffman(distDec)
+				if distSym > 29 {
+					return .Err("gzip: reserved distance symbol in deflate stream")
+				}
+				let dExtraBits = distExtra[distSym]
+				let dExtraVal = try self.ReadBits(dExtraBits)
+				let dist = distBase[distSym] + dExtraVal
+				if dist <= 0 || dist > out.Len() {
+					return .Err("gzip: back-reference distance precedes start of output buffer")
+				}
+
+				var k: I64 = 0
+				for k < length {
+					let copied = out[out.Len() - dist]
+					out.Push(copied)
+					k += 1
+				}
+			} else {
+				return .Err("gzip: reserved literal/length symbol in deflate stream")
+			}
+		}
+		.Ok(.())
+	}
+}
+
+fun DeflateDecompressAt(data: List[U8], startOffset: I64) -> struct(List[U8], I64) ! String {
+	if startOffset < 0 || startOffset >= data.Len() {
+		return .Err("gzip: empty or out-of-bounds deflate stream")
+	}
+
+	var reader = BitReader.New(data, startOffset)
+	let out: List[U8] = []
+	let lenBase = LenBaseTable()
+	let lenExtra = LenExtraTable()
+	let distBase = DistBaseTable()
+	let distExtra = DistExtraTable()
+	let clOrder = CodeLengthOrder()
+
+	var hasFixed = false
+	var fixedLitDec = HuffmanDecoder{ maxBits: 0; table: [] }
+	var fixedDistDec = HuffmanDecoder{ maxBits: 0; table: [] }
+
+	var isFinal = false
+	for !isFinal {
+		let bfinal = try reader.ReadBits(1)
+		let btype = try reader.ReadBits(2)
+		isFinal = bfinal == 1
+
+		if btype == 0 {
+			reader.AlignToByte()
+			if reader.bytePos + 4 > data.Len() {
+				return .Err("gzip: truncated stored block header")
+			}
+			let len = try reader.ReadAlignedU16LE()
+			let nlen = try reader.ReadAlignedU16LE()
+			if len ^ 0xFFFF != nlen {
+				return .Err("gzip: stored block LEN/NLEN one's-complement mismatch")
+			}
+			if reader.bytePos + len > data.Len() {
+				return .Err("gzip: truncated stored block payload")
+			}
+			var i: I64 = 0
+			for i < len {
+				out.Push(data[reader.bytePos + i])
+				i += 1
+			}
+			reader.bytePos += len
+		} else if btype == 1 {
+			if !hasFixed {
+				fixedLitDec = try BuildHuffmanDecoder(FixedLitLenLengths(), false)
+				fixedDistDec = try BuildHuffmanDecoder(FixedDistLengths(), true)
+				hasFixed = true
+			}
+			try reader.DecodeCompressedBlock(fixedLitDec, fixedDistDec, lenBase, lenExtra, distBase, distExtra, out)
+		} else if btype == 2 {
+			let hlit = try reader.ReadBits(5) + 257
+			let hdist = try reader.ReadBits(5) + 1
+			let hclen = try reader.ReadBits(4) + 4
+			if hlit > 286 {
+				return .Err("gzip: invalid HLIT (> 286) in dynamic Huffman block")
+			}
+
+			let clLengths: List[I64] = []
+			var i: I64 = 0
+			for i < 19 {
+				clLengths.Push(0)
+				i += 1
+			}
+			i = 0
+			for i < hclen {
+				let l = try reader.ReadBits(3)
+				clLengths.Set(clOrder[i], l)
+				i += 1
+			}
+			let clDec = try BuildHuffmanDecoder(clLengths, false)
+
+			let totalCodes = hlit + hdist
+			let allLengths: List[I64] = []
+			for allLengths.Len() < totalCodes {
+				let sym = try reader.DecodeHuffman(clDec)
+				if sym <= 15 {
+					allLengths.Push(sym)
+				} else if sym == 16 {
+					if allLengths.Len() == 0 {
+						return .Err("gzip: code-length repeat symbol 16 with no previous length")
+					}
+					let rep = 3 + try reader.ReadBits(2)
+					if allLengths.Len() + rep > totalCodes {
+						return .Err("gzip: code-length repeat overflows HLIT + HDIST")
+					}
+					let prev = allLengths[allLengths.Len() - 1]
+					var r: I64 = 0
+					for r < rep {
+						allLengths.Push(prev)
+						r += 1
+					}
+				} else if sym == 17 {
+					let rep = 3 + try reader.ReadBits(3)
+					if allLengths.Len() + rep > totalCodes {
+						return .Err("gzip: zero repeat (17) overflows HLIT + HDIST")
+					}
+					var r: I64 = 0
+					for r < rep {
+						allLengths.Push(0)
+						r += 1
+					}
+				} else if sym == 18 {
+					let rep = 11 + try reader.ReadBits(7)
+					if allLengths.Len() + rep > totalCodes {
+						return .Err("gzip: zero repeat (18) overflows HLIT + HDIST")
+					}
+					var r: I64 = 0
+					for r < rep {
+						allLengths.Push(0)
+						r += 1
+					}
+				} else {
+					return .Err("gzip: invalid code-length symbol")
+				}
+			}
+
+			let litLenLengths: List[I64] = []
+			i = 0
+			for i < hlit {
+				litLenLengths.Push(allLengths[i])
+				i += 1
+			}
+			if litLenLengths[256] == 0 {
+				return .Err("gzip: dynamic Huffman block missing end-of-block symbol 256")
+			}
+
+			let distLengths: List[I64] = []
+			i = hlit
+			for i < totalCodes {
+				distLengths.Push(allLengths[i])
+				i += 1
+			}
+
+			let litLenDec = try BuildHuffmanDecoder(litLenLengths, false)
+			let distDec = try BuildHuffmanDecoder(distLengths, true)
+			try reader.DecodeCompressedBlock(litLenDec, distDec, lenBase, lenExtra, distBase, distExtra, out)
+		} else {
+			return .Err("gzip: reserved deflate block type BTYPE=11")
+		}
+	}
+
+	reader.AlignToByte()
+	.Ok(.(out, reader.bytePos))
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE bitstream into uncompressed bytes.
+pub fun DeflateDecompress(data: List[U8]) -> List[U8] ! String {
+	let res = try DeflateDecompressAt(data, 0)
+	.Ok(res.0)
+}
+
+struct BitWriter {
+	out: List[U8]
+	bitBuf: U64
+	bitCount: I64
+}
+
+def BitWriter {
+	fun New() -> BitWriter {
+		let empty: List[U8] = []
+		BitWriter{ out: empty; bitBuf: 0 as U64; bitCount: 0 }
+	}
+
+	fun WriteBits(var self, val: I64, n: I64) {
+		if n <= 0 { return }
+		let mask: U64 = (1 as U64 << n as U64) - 1 as U64
+		self.bitBuf = self.bitBuf | (val as U64 & mask) << self.bitCount as U64
+		self.bitCount += n
+		for self.bitCount >= 8 {
+			self.out.Push((self.bitBuf & 0xFF as U64) as U8)
+			self.bitBuf = self.bitBuf >> 8 as U64
+			self.bitCount -= 8
+		}
+	}
+
+	fun FlushToByte(var self) {
+		if self.bitCount > 0 {
+			self.out.Push((self.bitBuf & 0xFF as U64) as U8)
+			self.bitBuf = 0 as U64
+			self.bitCount = 0
+		}
+	}
+
+	fun WriteAlignedU16LE(var self, val: I64) {
+		self.FlushToByte()
+		self.out.Push((val & 0xFF) as U8)
+		self.out.Push((val >> 8 & 0xFF) as U8)
+	}
+}
+
+struct LzToken {
+	isMatch: Bool
+	litOrLen: I64
+	dist: I64
+}
+
+struct RleToken {
+	sym: I64
+	extraVal: I64
+	extraBits: I64
+}
+
+fun EncodeLength(length: I64, lenBase: List[I64], lenExtra: List[I64]) -> struct(I64, I64, I64) {
+	if length == 258 { return .(285, 0, 0) }
+	var i: I64 = 27
+	for i >= 0 {
+		if length >= lenBase[i] { return .(257 + i, length - lenBase[i], lenExtra[i]) }
+		i -= 1
+	}
+	.(257, 0, 0)
+}
+
+fun EncodeDistance(dist: I64, distBase: List[I64], distExtra: List[I64]) -> struct(I64, I64, I64) {
+	var lo: I64 = 0
+	var hi: I64 = 29
+	var ans: I64 = 0
+	for lo <= hi {
+		let mid = lo + hi >> 1
+		if dist >= distBase[mid] {
+			ans = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	.(ans, dist - distBase[ans], distExtra[ans])
+}
+
+fun EnsureAtLeastTwoSymbols(freqs: List[I64]) -> List[I64] {
+	let out: List[I64] = []
+	var used: I64 = 0
+	for f in freqs {
+		out.Push(f)
+		if f > 0 {
+			used += 1
+		}
+	}
+	var sym: I64 = 0
+	for used < 2 && sym < out.Len() {
+		if out[sym] == 0 {
+			out.Set(sym, 1)
+			used += 1
+		}
+		sym += 1
+	}
+	out
+}
+
+fun BuildLimitedCodeLengths(freqs: List[I64], maxBits: I64) -> List[I64] {
+	let n = freqs.Len()
+	let lengths: List[I64] = []
+	var i: I64 = 0
+	for i < n {
+		lengths.Push(0)
+		i += 1
+	}
+
+	let activeSyms: List[I64] = []
+	let activeFreqs: List[I64] = []
+	i = 0
+	for i < n {
+		if freqs[i] > 0 {
+			activeSyms.Push(i)
+			activeFreqs.Push(freqs[i])
+		}
+		i += 1
+	}
+
+	let m = activeSyms.Len()
+	if m == 0 { return lengths }
+	if m == 1 {
+		lengths.Set(activeSyms[0], 1)
+		return lengths
+	}
+
+	let nodeFreq: List[I64] = []
+	let nodeLeft: List[I64] = []
+	let nodeRight: List[I64] = []
+	let alive: List[Bool] = []
+	i = 0
+	for i < m {
+		nodeFreq.Push(activeFreqs[i])
+		nodeLeft.Push(-1)
+		nodeRight.Push(-1)
+		alive.Push(true)
+		i += 1
+	}
+
+	var merges: I64 = 0
+	for merges < m - 1 {
+		var best1: I64 = -1
+		var best2: I64 = -1
+		var k: I64 = 0
+		for k < nodeFreq.Len() {
+			if alive[k] {
+				if best1 < 0 || nodeFreq[k] < nodeFreq[best1] {
+					best2 = best1
+					best1 = k
+				} else if best2 < 0 || nodeFreq[k] < nodeFreq[best2] {
+					best2 = k
+				}
+			}
+			k += 1
+		}
+		alive.Set(best1, false)
+		alive.Set(best2, false)
+		nodeFreq.Push(nodeFreq[best1] + nodeFreq[best2])
+		nodeLeft.Push(best1)
+		nodeRight.Push(best2)
+		alive.Push(true)
+		merges += 1
+	}
+
+	let totalNodes = nodeFreq.Len()
+	let nodeDepth: List[I64] = []
+	i = 0
+	for i < totalNodes {
+		nodeDepth.Push(0)
+		i += 1
+	}
+	var idx = totalNodes - 1
+	for idx >= m {
+		let d = nodeDepth[idx] + 1
+		nodeDepth.Set(nodeLeft[idx], d)
+		nodeDepth.Set(nodeRight[idx], d)
+		idx -= 1
+	}
+
+	let blCount: List[I64] = []
+	var b: I64 = 0
+	for b <= maxBits {
+		blCount.Push(0)
+		b += 1
+	}
+	i = 0
+	for i < m {
+		var d = nodeDepth[i]
+		if d > maxBits {
+			d = maxBits
+		}
+		blCount.Set(d, blCount[d] + 1)
+		i += 1
+	}
+
+	var kraft: I64 = 0
+	b = 1
+	for b <= maxBits {
+		kraft += blCount[b] << maxBits - b
+		b += 1
+	}
+	var overflow = kraft - (1 << maxBits)
+	for overflow > 0 {
+		var bits = maxBits - 1
+		for bits > 0 && blCount[bits] == 0 {
+			bits -= 1
+		}
+		blCount.Set(bits, blCount[bits] - 1)
+		blCount.Set(bits + 1, blCount[bits + 1] + 2)
+		blCount.Set(maxBits, blCount[maxBits] - 1)
+		overflow -= 1
+	}
+
+	// Sort active symbols by (frequency DESC, symbol ASC) so shorter code lengths go to more frequent symbols
+	let order: List[I64] = []
+	i = 0
+	for i < m {
+		order.Push(i)
+		i += 1
+	}
+	i = 1
+	for i < m {
+		let key = order[i]
+		let keyFreq = activeFreqs[key]
+		let keySym = activeSyms[key]
+		var j = i - 1
+		for j >= 0 {
+			let cur = order[j]
+			let curFreq = activeFreqs[cur]
+			let curSym = activeSyms[cur]
+			if curFreq < keyFreq || curFreq == keyFreq && curSym > keySym {
+				order.Set(j + 1, cur)
+				j -= 1
+			} else {
+				break
+			}
+		}
+		order.Set(j + 1, key)
+		i += 1
+	}
+
+	var pos: I64 = 0
+	b = 1
+	for b <= maxBits {
+		var count = blCount[b]
+		for count > 0 {
+			let leafIdx = order[pos]
+			lengths.Set(activeSyms[leafIdx], b)
+			pos += 1
+			count -= 1
+		}
+		b += 1
+	}
+	lengths
+}
+
+fun EncodeCodeLengthRle(combined: List[I64]) -> List[RleToken] {
+	let tokens: List[RleToken] = []
+	let n = combined.Len()
+	var i: I64 = 0
+	for i < n {
+		let val = combined[i]
+		var run: I64 = 1
+		for i + run < n && combined[i + run] == val {
+			run += 1
+		}
+		if val == 0 {
+			var rem = run
+			for rem >= 11 {
+				let take = if rem > 138 { 138 } else { rem }
+				tokens.Push(RleToken{ sym: 18; extraVal: take - 11; extraBits: 7 })
+				rem -= take
+			}
+			if rem >= 3 {
+				tokens.Push(RleToken{ sym: 17; extraVal: rem - 3; extraBits: 3 })
+				rem = 0
+			}
+			for rem > 0 {
+				tokens.Push(RleToken{ sym: 0; extraVal: 0; extraBits: 0 })
+				rem -= 1
+			}
+		} else {
+			tokens.Push(RleToken{ sym: val; extraVal: 0; extraBits: 0 })
+			var rem = run - 1
+			for rem >= 3 {
+				let take = if rem > 6 { 6 } else { rem }
+				tokens.Push(RleToken{ sym: 16; extraVal: take - 3; extraBits: 2 })
+				rem -= take
+			}
+			for rem > 0 {
+				tokens.Push(RleToken{ sym: val; extraVal: 0; extraBits: 0 })
+				rem -= 1
+			}
+		}
+		i += run
+	}
+	tokens
+}
+
+fun Hash3(data: List[U8], pos: I64) -> I64 {
+	let b0 = data[pos] as I64
+	let b1 = data[pos + 1] as I64
+	let b2 = data[pos + 2] as I64
+	(b0 << 10 ^ b1 << 5 ^ b2) * 506832829 >> 17 & HASH_MASK
+}
+
+fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, headPos: I64, prev: List[I64], maxChain: I64, niceLen: I64) -> struct(I64, I64) {
+	if headPos < 0 { return .(0, 0) }
+	var maxLen = blockEnd - pos
+	if maxLen > MAX_MATCH {
+		maxLen = MAX_MATCH
+	}
+	if maxLen < MIN_MATCH { return .(0, 0) }
+
+	let minCandidate = if pos > WINDOW_SIZE { pos - WINDOW_SIZE } else { 0 }
+	var bestLen: I64 = MIN_MATCH - 1
+	var bestDist: I64 = 0
+	var cand = headPos
+	var chain = maxChain
+	let b0 = data[pos]
+	let b1 = data[pos + 1]
+
+	for cand >= minCandidate && chain > 0 {
+		if data[cand + bestLen] == data[pos + bestLen] && data[cand] == b0 && data[cand + 1] == b1 {
+			var matchLen: I64 = 2
+			for matchLen < maxLen && data[cand + matchLen] == data[pos + matchLen] {
+				matchLen += 1
+			}
+			if matchLen > bestLen {
+				bestLen = matchLen
+				bestDist = pos - cand
+				if bestLen >= maxLen || bestLen >= niceLen { break }
+			}
+		}
+		let nextCand = prev[cand & WINDOW_MASK]
+		if nextCand >= cand { break }
+		cand = nextCand
+		chain -= 1
+	}
+
+	if bestLen >= MIN_MATCH {
+		.(bestLen, bestDist)
+	} else {
+		.(0, 0)
+	}
+}
+
+fun WriteStoredBlocks(data: List[U8]) -> List[U8] {
+	var writer = BitWriter.New()
+	if data.Len() == 0 {
+		writer.WriteBits(1, 1)
+		writer.WriteBits(0, 2)
+		writer.WriteAlignedU16LE(0)
+		writer.WriteAlignedU16LE(0xFFFF)
+		return writer.out
+	}
+
+	var off: I64 = 0
+	for off < data.Len() {
+		var chunkLen = data.Len() - off
+		if chunkLen > MAX_STORED_BLOCK {
+			chunkLen = MAX_STORED_BLOCK
+		}
+		let isFinal = off + chunkLen == data.Len()
+		writer.WriteBits(if isFinal { 1 } else { 0 }, 1)
+		writer.WriteBits(0, 2)
+		writer.WriteAlignedU16LE(chunkLen)
+		writer.WriteAlignedU16LE(chunkLen ^ 0xFFFF)
+		var i: I64 = 0
+		for i < chunkLen {
+			writer.out.Push(data[off + i])
+			i += 1
+		}
+		off += chunkLen
+	}
+	writer.out
+}
+
+/// Compresses raw `data` into an RFC 1951 DEFLATE bitstream at the given compression `level` (`0` = stored, `1..9` = LZ77 + Fixed/Dynamic/Stored optimal block selection, `< 0` = default level `6`).
+pub fun DeflateCompressLevel(data: List[U8], level: I64) -> List[U8] {
+	var lvl = level
+	if lvl < 0 {
+		lvl = 6
+	} else if lvl > 9 {
+		lvl = 9
+	}
+
+	if lvl == 0 { return WriteStoredBlocks(data) }
+
+	if data.Len() == 0 {
+		// Standard 2-byte Fixed Huffman empty block (BFINAL=1, BTYPE=01, EOB 256 = 0000000)
+		return [0x03 as U8, 0x00 as U8]
+	}
+
+	var maxChain: I64 = 32
+	var niceLen: I64 = 128
+	var useLazy = true
+	if lvl == 1 {
+		maxChain = 4
+		niceLen = 16
+		useLazy = false
+	} else if lvl <= 3 {
+		maxChain = 12
+		niceLen = 32
+		useLazy = false
+	} else if lvl <= 6 {
+		maxChain = 32
+		niceLen = 128
+		useLazy = true
+	} else {
+		maxChain = 128
+		niceLen = 258
+		useLazy = true
+	}
+
+	let head: List[I64] = []
+	var hi: I64 = 0
+	for hi < HASH_SIZE {
+		head.Push(-1)
+		hi += 1
+	}
+	let prev: List[I64] = []
+	var pi: I64 = 0
+	for pi < WINDOW_SIZE {
+		prev.Push(-1)
+		pi += 1
+	}
+
+	let lenBase = LenBaseTable()
+	let lenExtra = LenExtraTable()
+	let distBase = DistBaseTable()
+	let distExtra = DistExtraTable()
+	let clOrder = CodeLengthOrder()
+	let fixedLitLengths = FixedLitLenLengths()
+	let fixedLitRev = BuildCanonicalReversedCodes(fixedLitLengths)
+	let fixedDistLengths = FixedDistLengths()
+	let fixedDistRev = BuildCanonicalReversedCodes(fixedDistLengths)
+
+	var writer = BitWriter.New()
+	var blockStart: I64 = 0
+
+	for blockStart < data.Len() {
+		var blockEnd = blockStart + COMPRESS_BLOCK_SIZE
+		if blockEnd > data.Len() {
+			blockEnd = data.Len()
+		}
+		let isFinal = blockEnd == data.Len()
+
+		let tokens: List[LzToken] = []
+		let litLenFreq: List[I64] = []
+		var s: I64 = 0
+		for s < 286 {
+			litLenFreq.Push(0)
+			s += 1
+		}
+		let distFreq: List[I64] = []
+		s = 0
+		for s < 30 {
+			distFreq.Push(0)
+			s += 1
+		}
+
+		var pos = blockStart
+		for pos < blockEnd {
+			var matchLen: I64 = 0
+			var matchDist: I64 = 0
+			if pos + MIN_MATCH <= blockEnd {
+				let h = Hash3(data, pos)
+				let prevHead = head[h]
+				prev.Set(pos & WINDOW_MASK, prevHead)
+				head.Set(h, pos)
+				let m = FindBestMatch(data, pos, blockEnd, prevHead, prev, maxChain, niceLen)
+				matchLen = m.0
+				matchDist = m.1
+			}
+
+			if useLazy && matchLen >= MIN_MATCH && matchLen < 32 && pos + 1 + MIN_MATCH <= blockEnd {
+				let nextPos = pos + 1
+				let hNext = Hash3(data, nextPos)
+				let prevHeadNext = head[hNext]
+				let mNext = FindBestMatch(data, nextPos, blockEnd, prevHeadNext, prev, maxChain >> 1, niceLen)
+				if mNext.0 > matchLen + 1 {
+					// Emit current byte as literal and let next position take the longer match
+					let lit = data[pos] as I64
+					tokens.Push(LzToken{ isMatch: false; litOrLen: lit; dist: 0 })
+					litLenFreq.Set(lit, litLenFreq[lit] + 1)
+					pos += 1
+					continue
+				}
+			}
+
+			if matchLen >= MIN_MATCH {
+				tokens.Push(LzToken{ isMatch: true; litOrLen: matchLen; dist: matchDist })
+				let le = EncodeLength(matchLen, lenBase, lenExtra)
+				let de = EncodeDistance(matchDist, distBase, distExtra)
+				litLenFreq.Set(le.0, litLenFreq[le.0] + 1)
+				distFreq.Set(de.0, distFreq[de.0] + 1)
+
+				var step: I64 = 1
+				for step < matchLen {
+					let p = pos + step
+					if p + MIN_MATCH <= data.Len() {
+						let hStep = Hash3(data, p)
+						prev.Set(p & WINDOW_MASK, head[hStep])
+						head.Set(hStep, p)
+					}
+					step += 1
+				}
+				pos += matchLen
+			} else {
+				let lit = data[pos] as I64
+				tokens.Push(LzToken{ isMatch: false; litOrLen: lit; dist: 0 })
+				litLenFreq.Set(lit, litLenFreq[lit] + 1)
+				pos += 1
+			}
+		}
+
+		litLenFreq.Set(256, 1)
+
+		// 1. Compute exact bit cost of Stored block
+		let blockLen = blockEnd - blockStart
+		let bitsAfterHeader = (writer.bitCount + 3) % 8
+		let padBits = if bitsAfterHeader == 0 { 0 } else { 8 - bitsAfterHeader }
+		let storedBits = 3 + padBits + 32 + blockLen * 8
+
+		// 2. Compute exact bit cost of Fixed Huffman block
+		var fixedBits: I64 = 3
+		s = 0
+		for s < 286 {
+			let f = litLenFreq[s]
+			if f > 0 {
+				let extra = if s >= 257 { lenExtra[s - 257] } else { 0 }
+				fixedBits += f * (fixedLitLengths[s] + extra)
+			}
+			s += 1
+		}
+		s = 0
+		for s < 30 {
+			let f = distFreq[s]
+			if f > 0 {
+				fixedBits += f * (5 + distExtra[s])
+			}
+			s += 1
+		}
+
+		// 3. Build Dynamic Huffman trees and compute exact bit cost
+		let dynLitLengths = BuildLimitedCodeLengths(EnsureAtLeastTwoSymbols(litLenFreq), 15)
+		let dynDistLengths = BuildLimitedCodeLengths(EnsureAtLeastTwoSymbols(distFreq), 15)
+
+		var hlit: I64 = 286
+		for hlit > 257 && dynLitLengths[hlit - 1] == 0 {
+			hlit -= 1
+		}
+		var hdist: I64 = 30
+		for hdist > 1 && dynDistLengths[hdist - 1] == 0 {
+			hdist -= 1
+		}
+
+		let combinedLengths: List[I64] = []
+		s = 0
+		for s < hlit {
+			combinedLengths.Push(dynLitLengths[s])
+			s += 1
+		}
+		s = 0
+		for s < hdist {
+			combinedLengths.Push(dynDistLengths[s])
+			s += 1
+		}
+
+		let rleTokens = EncodeCodeLengthRle(combinedLengths)
+		let clFreq: List[I64] = []
+		s = 0
+		for s < 19 {
+			clFreq.Push(0)
+			s += 1
+		}
+		for rt in rleTokens {
+			clFreq.Set(rt.sym, clFreq[rt.sym] + 1)
+		}
+		let clLengths = BuildLimitedCodeLengths(EnsureAtLeastTwoSymbols(clFreq), 7)
+
+		var hclen: I64 = 19
+		for hclen > 4 && clLengths[clOrder[hclen - 1]] == 0 {
+			hclen -= 1
+		}
+
+		var dynBits: I64 = 3 + 5 + 5 + 4 + hclen * 3
+		for rt in rleTokens {
+			dynBits += clLengths[rt.sym] + rt.extraBits
+		}
+		s = 0
+		for s < 286 {
+			let f = litLenFreq[s]
+			if f > 0 {
+				let extra = if s >= 257 { lenExtra[s - 257] } else { 0 }
+				dynBits += f * (dynLitLengths[s] + extra)
+			}
+			s += 1
+		}
+		s = 0
+		for s < 30 {
+			let f = distFreq[s]
+			if f > 0 {
+				dynBits += f * (dynDistLengths[s] + distExtra[s])
+			}
+			s += 1
+		}
+
+		// Pick smallest representation among Stored, Fixed Huffman, and Dynamic Huffman
+		if storedBits <= fixedBits && storedBits <= dynBits {
+			writer.WriteBits(if isFinal { 1 } else { 0 }, 1)
+			writer.WriteBits(0, 2)
+			writer.WriteAlignedU16LE(blockLen)
+			writer.WriteAlignedU16LE(blockLen ^ 0xFFFF)
+			var bi = blockStart
+			for bi < blockEnd {
+				writer.out.Push(data[bi])
+				bi += 1
+			}
+		} else if fixedBits <= dynBits {
+			writer.WriteBits(if isFinal { 1 } else { 0 }, 1)
+			writer.WriteBits(1, 2)
+			for tok in tokens {
+				if tok.isMatch {
+					let le = EncodeLength(tok.litOrLen, lenBase, lenExtra)
+					let de = EncodeDistance(tok.dist, distBase, distExtra)
+					writer.WriteBits(fixedLitRev[le.0], fixedLitLengths[le.0])
+					if le.2 > 0 {
+						writer.WriteBits(le.1, le.2)
+					}
+					writer.WriteBits(fixedDistRev[de.0], fixedDistLengths[de.0])
+					if de.2 > 0 {
+						writer.WriteBits(de.1, de.2)
+					}
+				} else {
+					let lit = tok.litOrLen
+					writer.WriteBits(fixedLitRev[lit], fixedLitLengths[lit])
+				}
+			}
+			writer.WriteBits(fixedLitRev[256], fixedLitLengths[256])
+		} else {
+			let clRev = BuildCanonicalReversedCodes(clLengths)
+			let dynLitRev = BuildCanonicalReversedCodes(dynLitLengths)
+			let dynDistRev = BuildCanonicalReversedCodes(dynDistLengths)
+
+			writer.WriteBits(if isFinal { 1 } else { 0 }, 1)
+			writer.WriteBits(2, 2)
+			writer.WriteBits(hlit - 257, 5)
+			writer.WriteBits(hdist - 1, 5)
+			writer.WriteBits(hclen - 4, 4)
+			var ci: I64 = 0
+			for ci < hclen {
+				writer.WriteBits(clLengths[clOrder[ci]], 3)
+				ci += 1
+			}
+			for rt in rleTokens {
+				writer.WriteBits(clRev[rt.sym], clLengths[rt.sym])
+				if rt.extraBits > 0 {
+					writer.WriteBits(rt.extraVal, rt.extraBits)
+				}
+			}
+			for tok in tokens {
+				if tok.isMatch {
+					let le = EncodeLength(tok.litOrLen, lenBase, lenExtra)
+					let de = EncodeDistance(tok.dist, distBase, distExtra)
+					writer.WriteBits(dynLitRev[le.0], dynLitLengths[le.0])
+					if le.2 > 0 {
+						writer.WriteBits(le.1, le.2)
+					}
+					writer.WriteBits(dynDistRev[de.0], dynDistLengths[de.0])
+					if de.2 > 0 {
+						writer.WriteBits(de.1, de.2)
+					}
+				} else {
+					let lit = tok.litOrLen
+					writer.WriteBits(dynLitRev[lit], dynLitLengths[lit])
+				}
+			}
+			writer.WriteBits(dynLitRev[256], dynLitLengths[256])
+		}
+
+		blockStart = blockEnd
+	}
+
+	writer.FlushToByte()
+	writer.out
+}
+
+/// Compresses raw `data` into an RFC 1951 DEFLATE bitstream using default compression level `6`.
+pub fun DeflateCompress(data: List[U8]) -> List[U8] {
+	DeflateCompressLevel(data, 6)
+}
+
+/// Compresses raw `data` into an RFC 1950 `zlib` stream at the specified `level`.
+pub fun ZlibCompressLevel(data: List[U8], level: I64) -> List[U8] {
+	var lvl = level
+	if lvl < 0 {
+		lvl = 6
+	} else if lvl > 9 {
+		lvl = 9
+	}
+
+	let cmf: I64 = 0x78
+	var flevel: I64 = 2
+	if lvl <= 1 {
+		flevel = 0
+	} else if lvl <= 5 {
+		flevel = 1
+	} else if lvl == 6 {
+		flevel = 2
+	} else {
+		flevel = 3
+	}
+	let base = cmf << 8 | flevel << 6
+	let rem = base % 31
+	let fcheck = if rem == 0 { 0 } else { 31 - rem }
+	let flg = flevel << 6 | fcheck
+
+	let out: List[U8] = []
+	out.Push(cmf as U8)
+	out.Push(flg as U8)
+
+	let deflated = DeflateCompressLevel(data, lvl)
+	for b in deflated {
+		out.Push(b)
+	}
+
+	let adler = Adler32(data)
+	out.Push((adler >> 24 & 0xFF as U32) as U8)
+	out.Push((adler >> 16 & 0xFF as U32) as U8)
+	out.Push((adler >> 8 & 0xFF as U32) as U8)
+	out.Push((adler & 0xFF as U32) as U8)
+	out
+}
+
+/// Compresses raw `data` into an RFC 1950 `zlib` stream using default compression level `6`.
+pub fun ZlibCompress(data: List[U8]) -> List[U8] {
+	ZlibCompressLevel(data, 6)
+}
+
+/// Decompresses an RFC 1950 `zlib` stream, verifying `CMF`/`FLG` mod-31 header check, `CM=8`, `FDICT=0`, and big-endian Adler-32 trailer.
+pub fun ZlibDecompress(data: List[U8]) -> List[U8] ! String {
+	if data.Len() < 6 { return .Err("gzip: zlib stream too short") }
+	let cmf = data[0] as I64
+	let flg = data[1] as I64
+	if ((cmf << 8) + flg) % 31 != 0 {
+		return .Err("gzip: invalid zlib header checksum (CMF/FLG mod 31 != 0)")
+	}
+	if cmf & 0x0F != 8 {
+		return .Err("gzip: unsupported zlib compression method (expected CM=8)")
+	}
+	if cmf >> 4 & 0x0F > 7 {
+		return .Err("gzip: invalid zlib window size (CINFO > 7)")
+	}
+	if flg & 0x20 != 0 {
+		return .Err("gzip: zlib preset dictionary (FDICT=1) is not supported")
+	}
+
+	let res = try DeflateDecompressAt(data, 2)
+	let out = res.0
+	let pos = res.1
+	if pos + 4 > data.Len() { return .Err("gzip: truncated zlib Adler-32 trailer") }
+	if pos + 4 != data.Len() {
+		return .Err("gzip: unexpected trailing bytes after zlib stream")
+	}
+
+	let b0 = data[pos] as U32
+	let b1 = data[pos + 1] as U32
+	let b2 = data[pos + 2] as U32
+	let b3 = data[pos + 3] as U32
+	let expectedAdler = b0 << 24 | b1 << 16 | b2 << 8 | b3
+	let actualAdler = Adler32(out)
+	if actualAdler != expectedAdler {
+		return .Err("gzip: zlib Adler-32 checksum mismatch")
+	}
+	.Ok(out)
+}
+
+fun WriteU32LE(out: List[U8], val: U32) {
+	out.Push((val & 0xFF as U32) as U8)
+	out.Push((val >> 8 & 0xFF as U32) as U8)
+	out.Push((val >> 16 & 0xFF as U32) as U8)
+	out.Push((val >> 24 & 0xFF as U32) as U8)
+}
+
+fun ReadU32LE(data: List[U8], pos: I64) -> U32 {
+	let b0 = data[pos] as U32
+	let b1 = data[pos + 1] as U32
+	let b2 = data[pos + 2] as U32
+	let b3 = data[pos + 3] as U32
+	b0 | b1 << 8 | b2 << 16 | b3 << 24
+}
+
+fun HasNonNulBytes(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) != 0 as U8 { return true }
+		i += 1
+	}
+	false
+}
+
+fun AppendZeroTerminatedClean(out: List[U8], s: String) {
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b != 0 as U8 {
+			out.Push(b)
+		}
+		i += 1
+	}
+	out.Push(0 as U8)
+}
+
+/// Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` and compression `level`.
+pub fun GzipCompressWithMetaLevel(data: List[U8], meta: GzipMetadata, level: I64) -> List[U8] {
+	var lvl = level
+	if lvl < 0 {
+		lvl = 6
+	} else if lvl > 9 {
+		lvl = 9
+	}
+
+	let hasName = HasNonNulBytes(meta.filename)
+	let hasComment = HasNonNulBytes(meta.comment)
+	var flg: I64 = 0
+	if hasName {
+		flg = flg | FNAME
+	}
+	if hasComment {
+		flg = flg | FCOMMENT
+	}
+
+	var xfl: U8 = 0 as U8
+	if lvl >= 7 {
+		xfl = 2 as U8
+	} else if lvl == 1 {
+		xfl = 4 as U8
+	}
+
+	let out: List[U8] = []
+	out.Push(GZIP_ID1)
+	out.Push(GZIP_ID2)
+	out.Push(GZIP_CM_DEFLATE)
+	out.Push(flg as U8)
+	WriteU32LE(out, meta.mtime)
+	out.Push(xfl)
+	out.Push(meta.os)
+
+	if hasName {
+		AppendZeroTerminatedClean(out, meta.filename)
+	}
+	if hasComment {
+		AppendZeroTerminatedClean(out, meta.comment)
+	}
+
+	let deflated = DeflateCompressLevel(data, lvl)
+	for b in deflated {
+		out.Push(b)
+	}
+
+	let crc = Crc32(data)
+	let isize = (data.Len() as U64 & 0xFFFFFFFF as U64) as U32
+	WriteU32LE(out, crc)
+	WriteU32LE(out, isize)
+	out
+}
+
+/// Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` at default compression level `6`.
+pub fun GzipCompressWithMeta(data: List[U8], meta: GzipMetadata) -> List[U8] {
+	GzipCompressWithMetaLevel(data, meta, 6)
+}
+
+/// Compresses raw `data` into an RFC 1952 `.gz` stream at default compression level `6`.
+pub fun GzipCompress(data: List[U8]) -> List[U8] {
+	GzipCompressWithMetaLevel(data, GzipMetadata{}, 6)
+}
+
+/// Compresses raw `data` into an RFC 1952 `.gz` stream at the specified `level`.
+pub fun GzipCompressLevel(data: List[U8], level: I64) -> List[U8] {
+	GzipCompressWithMetaLevel(data, GzipMetadata{}, level)
+}
+
+fun ReadZeroTerminatedString(data: List[U8], startPos: I64) -> struct(String, I64) ! String {
+	let sb = StringBuilder.New()
+	var pos = startPos
+	for pos < data.Len() {
+		let b = data[pos]
+		pos += 1
+		if b == 0 as U8 { return .Ok(.(sb.Build(), pos)) }
+		sb.AppendByte(b)
+	}
+	.Err("gzip: unterminated zero-terminated string in gzip header")
+}
+
+fun ParseGzipMemberHeader(data: List[U8], startPos: I64, crcTable: List[U32]) -> struct(GzipMetadata, I64) ! String {
+	if startPos + 10 > data.Len() {
+		return .Err("gzip: truncated 10-byte gzip header")
+	}
+	if data[startPos] != GZIP_ID1 || data[startPos + 1] != GZIP_ID2 {
+		return .Err("gzip: invalid gzip magic bytes (expected 0x1f 0x8b)")
+	}
+	if data[startPos + 2] != GZIP_CM_DEFLATE {
+		return .Err("gzip: unsupported gzip compression method (expected CM=8)")
+	}
+	let flg = data[startPos + 3] as I64
+	if flg & FRESERVED != 0 {
+		return .Err("gzip: non-zero reserved gzip header flag bits")
+	}
+
+	let mtime = ReadU32LE(data, startPos + 4)
+	let os = data[startPos + 9]
+	var pos = startPos + 10
+	var filename = ""
+	var comment = ""
+
+	if flg & FEXTRA != 0 {
+		if pos + 2 > data.Len() { return .Err("gzip: truncated FEXTRA XLEN field") }
+		let xlen = data[pos] as I64 | data[pos + 1] as I64 << 8
+		pos += 2
+		if pos + xlen > data.Len() { return .Err("gzip: truncated FEXTRA payload") }
+		pos += xlen
+	}
+
+	if flg & FNAME != 0 {
+		let nr = try ReadZeroTerminatedString(data, pos)
+		filename = nr.0
+		pos = nr.1
+	}
+
+	if flg & FCOMMENT != 0 {
+		let cr = try ReadZeroTerminatedString(data, pos)
+		comment = cr.0
+		pos = cr.1
+	}
+
+	if flg & FHCRC != 0 {
+		if pos + 2 > data.Len() {
+			return .Err("gzip: truncated FHCRC header CRC16 field")
+		}
+		let expectedCrc16 = data[pos] as U32 | data[pos + 1] as U32 << 8
+		let hdrCrc = Crc32RangeWithTable(data, startPos, pos, crcTable) & 0xFFFF as U32
+		if hdrCrc != expectedCrc16 {
+			return .Err("gzip: header CRC16 (FHCRC) mismatch")
+		}
+		pos += 2
+	}
+
+	let meta = GzipMetadata{
+		mtime: mtime
+		filename: filename
+		comment: comment
+		os: os
+	}
+	.Ok(.(meta, pos))
+}
+
+/// Parses and validates the RFC 1952 header metadata of the first member in a `.gz` stream.
+pub fun GzipReadHeader(data: List[U8]) -> GzipMetadata ! String {
+	if data.Len() < 18 { return .Err("gzip: stream too short") }
+	let table = BuildCrc32Table()
+	let parsed = try ParseGzipMemberHeader(data, 0, table)
+	.Ok(parsed.0)
+}
+
+/// Decompresses an RFC 1952 `.gz` stream (including concatenated multi-member streams, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`, and little-endian CRC-32 + `ISIZE` mod 2^32 verification) and returns `(bytes, firstMemberMetadata)`.
+pub fun GzipDecompressWithMeta(data: List[U8]) -> struct(List[U8], GzipMetadata) ! String {
+	if data.Len() < 18 { return .Err("gzip: stream too short") }
+	let crcTable = BuildCrc32Table()
+	let totalOut: List[U8] = []
+	var firstMeta = GzipMetadata{}
+	var isFirst = true
+	var pos: I64 = 0
+
+	for pos < data.Len() {
+		let hdrRes = try ParseGzipMemberHeader(data, pos, crcTable)
+		if isFirst {
+			firstMeta = hdrRes.0
+			isFirst = false
+		}
+		pos = hdrRes.1
+
+		let defRes = try DeflateDecompressAt(data, pos)
+		let memberOut = defRes.0
+		pos = defRes.1
+
+		if pos + 8 > data.Len() {
+			return .Err("gzip: truncated 8-byte CRC32/ISIZE trailer")
+		}
+		let expectedCrc = ReadU32LE(data, pos)
+		let expectedISize = ReadU32LE(data, pos + 4)
+		pos += 8
+
+		let actualCrc = Crc32RangeWithTable(memberOut, 0, memberOut.Len(), crcTable)
+		if actualCrc != expectedCrc { return .Err("gzip: CRC-32 checksum mismatch") }
+		let actualISize = (memberOut.Len() as U64 & 0xFFFFFFFF as U64) as U32
+		if actualISize != expectedISize {
+			return .Err("gzip: ISIZE uncompressed length mismatch")
+		}
+
+		for b in memberOut {
+			totalOut.Push(b)
+		}
+	}
+
+	.Ok(.(totalOut, firstMeta))
+}
+
+/// Decompresses an RFC 1952 `.gz` stream (supporting all header flags and concatenated multi-member streams).
+pub fun GzipDecompress(data: List[U8]) -> List[U8] ! String {
+	let res = try GzipDecompressWithMeta(data)
+	.Ok(res.0)
+}
+
+/// Compresses UTF-8 / raw string `s` into an RFC 1952 `.gz` byte stream.
+pub fun GzipCompressString(s: String) -> List[U8] {
+	GzipCompress(StringToBytes(s))
+}
+
+/// Decompresses an RFC 1952 `.gz` byte stream directly into a `String`.
+pub fun GzipDecompressString(data: List[U8]) -> String ! String {
+	let bytes = try GzipDecompress(data)
+	.Ok(BytesToString(bytes))
+}
