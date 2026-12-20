@@ -106,13 +106,6 @@ struct GzipTables {
 	fixedDistDec: HuffmanDecoder
 }
 
-// WORKAROUND(lin): module-level `sync.Once[T].New()` hits IR001 in `__lin_user_init_globals`;
-// use built-in `Mutex[?GzipTables]` for thread-safe lazy table caching.
-let GZIP_TABLES_CACHE: Mutex[?GzipTables] = Mutex[?GzipTables].New(Option[GzipTables].None)
-
-/// Computes the table-driven IEEE 802.3 CRC-32 checksum over raw `data` bytes.
-
-/// Computes the table-driven IEEE 802.3 CRC-32 checksum over raw `data` bytes.
 fun BuildGzipTables() -> GzipTables {
 	let lenBase = LenBaseTable()
 	let lenExtra = LenExtraTable()
@@ -206,7 +199,6 @@ fun BuildGzipTables() -> GzipTables {
 	}
 }
 
-/// Computes the RFC 1950 Adler-32 checksum (modulo 65521) over raw `data` bytes.
 fun GetGzipTables() -> GzipTables {
 	if let .Some(t) = GZIP_TABLES_CACHE.Get() {
 		return t
@@ -223,7 +215,6 @@ fun GetGzipTables() -> GzipTables {
 	}
 }
 
-/// Computes the RFC 1950 Adler-32 checksum (modulo 65521) over raw `data` bytes.
 fun Crc32RangeWithTable(data: List[U8], start: I64, endExclusive: I64, table: List[U32]) -> U32 {
 	var crc: U32 = 0xFFFFFFFF as U32
 	var i = start
@@ -235,15 +226,18 @@ fun Crc32RangeWithTable(data: List[U8], start: I64, endExclusive: I64, table: Li
 	crc ^ 0xFFFFFFFF as U32
 }
 
+/// Computes the table-driven IEEE 802.3 CRC-32 checksum over raw `data` bytes.
 pub fun Crc32(data: List[U8]) -> U32 {
 	let tables = GetGzipTables()
 	Crc32RangeWithTable(data, 0, data.Len(), tables.crc32)
 }
 
+/// Computes the table-driven IEEE 802.3 CRC-32 checksum over raw `data` bytes.
 pub fun Crc32Bytes(data: List[U8]) -> U32 {
 	Crc32(data)
 }
 
+/// Computes the RFC 1950 Adler-32 checksum (modulo 65521) over raw `data` bytes.
 pub fun Adler32(data: List[U8]) -> U32 {
 	var s1: U64 = 1 as U64
 	var s2: U64 = 0 as U64
@@ -265,6 +259,7 @@ pub fun Adler32(data: List[U8]) -> U32 {
 	((s2 << 16 as U64 | s1) & 0xFFFFFFFF as U64) as U32
 }
 
+/// Computes the RFC 1950 Adler-32 checksum (modulo 65521) over raw `data` bytes.
 pub fun Adler32Bytes(data: List[U8]) -> U32 {
 	Adler32(data)
 }
@@ -468,7 +463,6 @@ fun BuildCanonicalReversedCodes(lengths: List[I64]) -> List[I64] {
 	revCodes
 }
 
-/// Decompresses a raw RFC 1951 DEFLATE bitstream into uncompressed bytes.
 struct BitReader {
 	data: List[U8]
 
@@ -733,9 +727,12 @@ fun DeflateDecompressAt(data: List[U8], startOffset: I64) -> struct(List[U8], I6
 	.Ok(.(out, nextPos))
 }
 
+/// Decompresses a raw RFC 1951 DEFLATE bitstream into uncompressed bytes.
 pub fun DeflateDecompress(data: List[U8]) -> List[U8] ! String {
 	let res = try DeflateDecompressAt(data, 0)
 	.Ok(res.0)
+
+	// Sort active symbols by (frequency DESC, symbol ASC) so shorter code lengths go to more frequent symbols
 }
 
 struct BitWriter {
@@ -793,14 +790,24 @@ struct RleToken {
 	sym: I64
 	extraVal: I64
 	extraBits: I64
-
-	// Sort active symbols by (frequency DESC, symbol ASC) so shorter code lengths go to more frequent symbols
 }
 
 fun EncodeLengthFast(length: I64, tables: GzipTables) -> struct(I64, I64, I64) {
 	let sym = tables.lenSymByLen[length]
 	let idx = sym - 257
 	.(sym, length - tables.lenBase[idx], tables.lenExtra[idx])
+
+	// Standard 2-byte Fixed Huffman empty block (BFINAL=1, BTYPE=01, EOB 256 = 0000000)
+
+	// Emit current byte as literal and let next position take the longer match
+
+	// 1. Compute exact bit cost of Stored block
+
+	// 2. Compute exact bit cost of Fixed Huffman block
+
+	// 3. Build Dynamic Huffman trees and compute exact bit cost
+
+	// Pick smallest representation among Stored, Fixed Huffman, and Dynamic Huffman
 }
 
 fun EncodeDistanceFast(dist: I64, tables: GzipTables) -> struct(I64, I64, I64) {
@@ -1025,21 +1032,8 @@ fun EncodeCodeLengthRle(combined: List[I64]) -> List[RleToken] {
 		i += run
 	}
 	tokens
-
-	// Standard 2-byte Fixed Huffman empty block (BFINAL=1, BTYPE=01, EOB 256 = 0000000)
-
-	// Emit current byte as literal and let next position take the longer match
-
-	// 1. Compute exact bit cost of Stored block
-
-	// 2. Compute exact bit cost of Fixed Huffman block
-
-	// 3. Build Dynamic Huffman trees and compute exact bit cost
-
-	// Pick smallest representation among Stored, Fixed Huffman, and Dynamic Huffman
 }
 
-/// Compresses raw `data` into an RFC 1951 DEFLATE bitstream at the given compression `level` (`0` = stored, `1..9` = LZ77 + Fixed/Dynamic/Stored optimal block selection, `< 0` = default level `6`).
 fun Hash3(data: List[U8], pos: I64) -> I64 {
 	let b0 = data[pos] as I64
 	let b1 = data[pos + 1] as I64
@@ -1047,7 +1041,6 @@ fun Hash3(data: List[U8], pos: I64) -> I64 {
 	(b0 << 10 ^ b1 << 5 ^ b2) * 506832829 >> 17 & HASH_MASK
 }
 
-/// Compresses raw `data` into an RFC 1951 DEFLATE bitstream using default compression level `6`.
 fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, headPos: I64, prev: List[I64], maxChain: I64, niceLen: I64) -> struct(I64, I64) {
 	if headPos < 0 { return .(0, 0) }
 	var maxLen = blockEnd - pos
@@ -1089,7 +1082,6 @@ fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, headPos: I64, prev: L
 	}
 }
 
-/// Compresses raw `data` into an RFC 1950 `zlib` stream at the specified `level`.
 fun WriteStoredBlocksInto(data: List[U8], out: List[U8]) {
 	var writer = BitWriter.Into(out)
 	if data.Len() == 0 {
@@ -1120,7 +1112,6 @@ fun WriteStoredBlocksInto(data: List[U8], out: List[U8]) {
 	}
 }
 
-/// Compresses raw `data` into an RFC 1950 `zlib` stream using default compression level `6`.
 fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 	var lvl = level
 	if lvl < 0 {
@@ -1440,17 +1431,19 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 	writer.FlushToByte()
 }
 
-/// Decompresses an RFC 1950 `zlib` stream, verifying `CMF`/`FLG` mod-31 header check, `CM=8`, `FDICT=0`, and big-endian Adler-32 trailer.
+/// Compresses raw `data` into an RFC 1951 DEFLATE bitstream at the given compression `level` (`0` = stored, `1..9` = LZ77 + Fixed/Dynamic/Stored optimal block selection, `< 0` = default level `6`).
 pub fun DeflateCompressLevel(data: List[U8], level: I64) -> List[U8] {
 	let out: List[U8] = []
 	DeflateCompressLevelInto(data, level, out)
 	out
 }
 
+/// Compresses raw `data` into an RFC 1951 DEFLATE bitstream using default compression level `6`.
 pub fun DeflateCompress(data: List[U8]) -> List[U8] {
 	DeflateCompressLevel(data, 6)
 }
 
+/// Compresses raw `data` into an RFC 1950 `zlib` stream at the specified `level`.
 pub fun ZlibCompressLevel(data: List[U8], level: I64) -> List[U8] {
 	var lvl = level
 	if lvl < 0 {
@@ -1489,10 +1482,12 @@ pub fun ZlibCompressLevel(data: List[U8], level: I64) -> List[U8] {
 	out
 }
 
+/// Compresses raw `data` into an RFC 1950 `zlib` stream using default compression level `6`.
 pub fun ZlibCompress(data: List[U8]) -> List[U8] {
 	ZlibCompressLevel(data, 6)
 }
 
+/// Decompresses an RFC 1950 `zlib` stream, verifying `CMF`/`FLG` mod-31 header check, `CM=8`, `FDICT=0`, and big-endian Adler-32 trailer.
 pub fun ZlibDecompress(data: List[U8]) -> List[U8] ! String {
 	if data.Len() < ZLIB_MIN_LEN { return .Err("gzip: zlib stream too short") }
 	let cmf = data[0] as I64
@@ -1530,7 +1525,6 @@ pub fun ZlibDecompress(data: List[U8]) -> List[U8] ! String {
 	.Ok(out)
 }
 
-/// Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` and compression `level`.
 fun WriteU32LE(out: List[U8], val: U32) {
 	out.Push((val & 0xFF as U32) as U8)
 	out.Push((val >> 8 & 0xFF as U32) as U8)
@@ -1538,7 +1532,6 @@ fun WriteU32LE(out: List[U8], val: U32) {
 	out.Push((val >> 24 & 0xFF as U32) as U8)
 }
 
-/// Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` at default compression level `6`.
 fun ReadU32LE(data: List[U8], pos: I64) -> U32 {
 	let b0 = data[pos] as U32
 	let b1 = data[pos + 1] as U32
@@ -1547,7 +1540,6 @@ fun ReadU32LE(data: List[U8], pos: I64) -> U32 {
 	b0 | b1 << 8 | b2 << 16 | b3 << 24
 }
 
-/// Compresses raw `data` into an RFC 1952 `.gz` stream at default compression level `6`.
 fun HasNonNulBytes(s: String) -> Bool {
 	var i: I64 = 0
 	for i < s.Len() {
@@ -1557,7 +1549,6 @@ fun HasNonNulBytes(s: String) -> Bool {
 	false
 }
 
-/// Compresses raw `data` into an RFC 1952 `.gz` stream at the specified `level`.
 fun AppendZeroTerminatedClean(out: List[U8], s: String) {
 	var i: I64 = 0
 	for i < s.Len() {
@@ -1570,6 +1561,7 @@ fun AppendZeroTerminatedClean(out: List[U8], s: String) {
 	out.Push(0 as U8)
 }
 
+/// Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` and compression `level`.
 pub fun GzipCompressWithMetaLevel(data: List[U8], meta: GzipMetadata, level: I64) -> List[U8] {
 	var lvl = level
 	if lvl < 0 {
@@ -1620,21 +1612,21 @@ pub fun GzipCompressWithMetaLevel(data: List[U8], meta: GzipMetadata, level: I64
 	out
 }
 
+/// Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` at default compression level `6`.
 pub fun GzipCompressWithMeta(data: List[U8], meta: GzipMetadata) -> List[U8] {
 	GzipCompressWithMetaLevel(data, meta, 6)
 }
 
-/// Parses and validates the RFC 1952 header metadata of the first member in a `.gz` stream.
+/// Compresses raw `data` into an RFC 1952 `.gz` stream at default compression level `6`.
 pub fun GzipCompress(data: List[U8]) -> List[U8] {
 	GzipCompressWithMetaLevel(data, GzipMetadata{}, 6)
 }
 
-/// Decompresses an RFC 1952 `.gz` stream (including concatenated multi-member streams, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`, and little-endian CRC-32 + `ISIZE` mod 2^32 verification) and returns `(bytes, firstMemberMetadata)`.
+/// Compresses raw `data` into an RFC 1952 `.gz` stream at the specified `level`.
 pub fun GzipCompressLevel(data: List[U8], level: I64) -> List[U8] {
 	GzipCompressWithMetaLevel(data, GzipMetadata{}, level)
 }
 
-/// Decompresses an RFC 1952 `.gz` stream (supporting all header flags and concatenated multi-member streams).
 fun ReadZeroTerminatedString(data: List[U8], startPos: I64) -> struct(String, I64) ! String {
 	let sb = StringBuilder.New()
 	var pos = startPos
@@ -1647,7 +1639,6 @@ fun ReadZeroTerminatedString(data: List[U8], startPos: I64) -> struct(String, I6
 	.Err("gzip: unterminated zero-terminated string in gzip header")
 }
 
-/// Compresses UTF-8 / raw string `s` into an RFC 1952 `.gz` byte stream.
 fun ParseGzipMemberHeader(data: List[U8], startPos: I64, crcTable: List[U32]) -> struct(GzipMetadata, I64) ! String {
 	if startPos + GZIP_HEADER_LEN > data.Len() {
 		return .Err("gzip: truncated 10-byte gzip header")
@@ -1710,7 +1701,7 @@ fun ParseGzipMemberHeader(data: List[U8], startPos: I64, crcTable: List[U32]) ->
 	.Ok(.(meta, pos))
 }
 
-/// Decompresses an RFC 1952 `.gz` byte stream directly into a `String`.
+/// Parses and validates the RFC 1952 header metadata of the first member in a `.gz` stream.
 pub fun GzipReadHeader(data: List[U8]) -> GzipMetadata ! String {
 	if data.Len() < GZIP_MIN_LEN { return .Err("gzip: stream too short") }
 	let tables = GetGzipTables()
@@ -1718,6 +1709,7 @@ pub fun GzipReadHeader(data: List[U8]) -> GzipMetadata ! String {
 	.Ok(parsed.0)
 }
 
+/// Decompresses an RFC 1952 `.gz` stream (including concatenated multi-member streams, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`, and little-endian CRC-32 + `ISIZE` mod 2^32 verification) and returns `(bytes, firstMemberMetadata)`.
 pub fun GzipDecompressWithMeta(data: List[U8]) -> struct(List[U8], GzipMetadata) ! String {
 	if data.Len() < GZIP_MIN_LEN { return .Err("gzip: stream too short") }
 	let crcTable = GetGzipTables().crc32
@@ -1756,15 +1748,18 @@ pub fun GzipDecompressWithMeta(data: List[U8]) -> struct(List[U8], GzipMetadata)
 	.Ok(.(totalOut, firstMeta))
 }
 
+/// Decompresses an RFC 1952 `.gz` stream (supporting all header flags and concatenated multi-member streams).
 pub fun GzipDecompress(data: List[U8]) -> List[U8] ! String {
 	let res = try GzipDecompressWithMeta(data)
 	.Ok(res.0)
 }
 
+/// Compresses UTF-8 / raw string `s` into an RFC 1952 `.gz` byte stream.
 pub fun GzipCompressString(s: String) -> List[U8] {
 	GzipCompress(StringToBytes(s))
 }
 
+/// Decompresses an RFC 1952 `.gz` byte stream directly into a `String`.
 pub fun GzipDecompressString(data: List[U8]) -> String ! String {
 	let bytes = try GzipDecompress(data)
 	.Ok(BytesToString(bytes))

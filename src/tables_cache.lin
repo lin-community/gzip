@@ -1,0 +1,3 @@
+// WORKAROUND(lin): module-level `sync.Once[T].New()` hits IR001 in `__lin_user_init_globals`;
+// use built-in `Mutex[?GzipTables]` for thread-safe lazy table caching.
+let GZIP_TABLES_CACHE: Mutex[?GzipTables] = Mutex[?GzipTables].New(Option[GzipTables].None)
