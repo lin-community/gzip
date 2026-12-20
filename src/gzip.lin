@@ -106,6 +106,9 @@ struct GzipTables {
 	fixedDistDec: HuffmanDecoder
 }
 
+// Thread-safe lazy cache of the shared gzip tables, initialized once on first use.
+let GZIP_TABLES_CACHE: Mutex[?GzipTables] = Mutex[?GzipTables].New(Option[GzipTables].None)
+
 fun BuildGzipTables() -> GzipTables {
 	let lenBase = LenBaseTable()
 	let lenExtra = LenExtraTable()

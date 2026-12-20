@@ -745,13 +745,11 @@ fun BenchGzipAndCrc32(b: ^testing.Bench) {
 	let compressed = GzipCompress(data)
 
 	b.Run("crc32_64k", (sb) => {
-
 		sb.SetBytes(data.Len())
 		sb.Iter(() => { sb.Keep(Crc32(data)) })
 	})
 
 	b.Run("gzip_compress_64k", (sb) => {
-
 		sb.SetBytes(data.Len())
 		sb.Iter(() => {
 			let out = GzipCompress(data)
@@ -760,7 +758,6 @@ fun BenchGzipAndCrc32(b: ^testing.Bench) {
 	})
 
 	b.Run("gzip_decompress_64k", (sb) => {
-
 		sb.SetBytes(data.Len())
 		sb.Iter(() => {
 			match GzipDecompress(compressed) {
