@@ -665,3 +665,109 @@ fun TestDynamicHuffmanAndDistanceMalformedEdgeCases(t: ^testing.Test) {
 	w4.FlushToByte()
 	AssertIsErr(t, DeflateDecompress(w4.out), "reserved distance symbol 30")
 }
+
+@Test
+fun TestMultiMemberTruncationCrcMismatchAndOptionalHeaders(t: ^testing.Test) {
+	// 1. Optional FEXTRA-only and FEXTRA+FNAME member headers
+	let payloadA = StringToBytes("member-alpha-payload-1234567890")
+	let payloadB = StringToBytes("member-beta-payload-abcdefghij")
+	let gzB = GzipCompressWithMeta(payloadB, GzipMetadata{ filename: "beta.bin"; mtime: 42 as U32 })
+
+	// Hand-craft member A with FEXTRA (XLEN=4, extra="LN\x00\x00") + FNAME ("alpha.txt\0")
+	let gzA: List[U8] = [0x1F as U8, 0x8B as U8, 0x08 as U8, (FEXTRA | FNAME) as U8, 0x01 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x00 as U8, 0x03 as U8, 0x04 as U8, 0x00 as U8, b'L', b'N', 0x00 as U8, 0x00 as U8]
+	for b in StringToBytes("alpha.txt") {
+		gzA.Push(b)
+	}
+	gzA.Push(0x00 as U8)
+	for b in DeflateCompress(payloadA) {
+		gzA.Push(b)
+	}
+	WriteU32LE(gzA, Crc32(payloadA))
+	WriteU32LE(gzA, payloadA.Len() as U32)
+
+	// Concatenated 2-member gzip stream
+	let multi: List[U8] = []
+	for b in gzA {
+		multi.Push(b)
+	}
+	for b in gzB {
+		multi.Push(b)
+	}
+
+	let expectedConcat: List[U8] = []
+	for b in payloadA {
+		expectedConcat.Push(b)
+	}
+	for b in payloadB {
+		expectedConcat.Push(b)
+	}
+
+	match GzipDecompressWithMeta(multi) {
+		.Ok(res) => {
+			t.Assert(EqualBytes(res.0, expectedConcat))
+			t.Equal(res.1.filename, "alpha.txt")
+			t.Equal(res.1.mtime, 1 as U32)
+		}
+		.Err(e) => t.Fail("multi-member FEXTRA+FNAME decompress failed: " + e)
+	}
+
+	// 2. CRC mismatch in second member of multi-member stream must be rejected
+	let badSecondCrc = CloneByteList(multi)
+	let secondCrcOff = badSecondCrc.Len() - 8
+	badSecondCrc.Set(secondCrcOff, (badSecondCrc[secondCrcOff] as I64 ^ 0x80) as U8)
+	AssertIsErr(t, GzipDecompress(badSecondCrc), "CRC mismatch in 2nd gzip member")
+
+	// 3. Truncated trailer (1..7 bytes missing from end of valid gzip stream)
+	var trim: I64 = 1
+	for trim <= 7 {
+		let trunc: List[U8] = []
+		var k: I64 = 0
+		for k < gzA.Len() - trim {
+			trunc.Push(gzA[k])
+			k += 1
+		}
+		AssertIsErr(t, GzipDecompress(trunc), "truncated gzip trailer")
+		trim += 1
+	}
+}
+
+@Bench
+fun BenchGzipAndCrc32(b: ^testing.Bench) {
+	let chunk = StringToBytes(BuildExpectedDynamicLogText())
+	let data: List[U8] = []
+	var rep: I64 = 0
+	for rep < 35 {
+		for ch in chunk {
+			data.Push(ch)
+		}
+		rep += 1
+	}
+	let compressed = GzipCompress(data)
+
+	b.Run("crc32_64k", (sb) => {
+
+		sb.SetBytes(data.Len())
+		sb.Iter(() => { sb.Keep(Crc32(data)) })
+	})
+
+	b.Run("gzip_compress_64k", (sb) => {
+
+		sb.SetBytes(data.Len())
+		sb.Iter(() => {
+			let out = GzipCompress(data)
+			sb.Keep(out.Len())
+		})
+	})
+
+	b.Run("gzip_decompress_64k", (sb) => {
+
+		sb.SetBytes(data.Len())
+		sb.Iter(() => {
+			match GzipDecompress(compressed) {
+
+				.Ok(out) => sb.Keep(out.Len())
+				.Err(_) => {}
+			}
+		})
+	})
+}
