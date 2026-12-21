@@ -10,13 +10,13 @@ Pure-Lin RFC 1951 DEFLATE, RFC 1950 `zlib`, and RFC 1952 `gzip` compression and 
 - **RFC 1951 DEFLATE Compressor (`DeflateCompress`, `DeflateCompressLevel`)**: Level `0` stored-block emitter (`<= 65535` bytes/block) and levels `1..9` hash-chain LZ77 match finder (`3..258` length, `1..32768` distance, lazy matching) with optimal per-block Stored / Fixed Huffman / length-limited Dynamic Huffman selection interoperable with C `zlib` and `gunzip`.
 - **RFC 1950 `zlib` Wrapper (`ZlibCompress`, `ZlibDecompress`)**: `CMF`/`FLG` modulo-31 header check, `CM=8` & `CINFO<=7` validation, `FDICT` rejection, and big-endian Adler-32 verification.
 - **RFC 1952 `gzip` Wrapper (`GzipCompress`, `GzipCompressWithMeta`, `GzipDecompress`, `GzipDecompressWithMeta`, `GzipReadHeader`)**: Full support for `GzipMetadata` (`mtime`, `filename`, `comment`, `os`), `FTEXT`/`FHCRC`/`FEXTRA`/`FNAME`/`FCOMMENT` header flags, concatenated multi-member `.gz` streams (RFC 1952 §2.2), little-endian CRC-32 and `ISIZE` (`mod 2^32`) verification, plus `GzipCompressString` and `GzipDecompressString` helpers.
-- **Bounded Decompression (`DeflateDecompressWithLimit`, `ZlibDecompressWithLimit`, `GzipDecompressWithLimit`)**: Caller-specified `maxOutput` byte caps enforced incrementally during inflation (stored blocks, literals, and LZ77 matches) so decompression bombs fail early with `"gzip: decompressed output exceeds configured limit"`. Exact-limit outputs succeed; negative limits are rejected. `DEFAULT_MAX_OUTPUT_BYTES` (256 MiB) is provided as a recommended cap for untrusted input. Legacy `DeflateDecompress` / `ZlibDecompress` / `GzipDecompress` remain unbounded for 0.1.x compatibility.
+- **Bounded Decompression (`DeflateDecompressWithLimit`, `ZlibDecompressWithLimit`, `GzipDecompressWithLimit`, `GzipDecompressWithMetaWithLimit`)**: Caller-specified `maxOutput` byte caps enforced incrementally during inflation (stored blocks, literals, and LZ77 matches) so decompression bombs fail early with `"gzip: decompressed output exceeds configured limit"`. Exact-limit outputs succeed; negative limits are rejected. Starting in `0.2.2`, `DeflateDecompress`, `ZlibDecompress`, `GzipDecompress`, `GzipDecompressWithMeta`, and `GzipDecompressString` enforce `DEFAULT_MAX_OUTPUT_BYTES` (256 MiB) by default; use `*WithLimit` when an explicit higher or lower cap is needed.
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/gzip" = "0.2.1"
+"lin-community/gzip" = "0.2.2"
 ```
 
 ```bash
