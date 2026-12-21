@@ -80,6 +80,28 @@ fun CloneByteList(src: List[U8]) -> List[U8] {
 	out
 }
 
+fun DropTail(src: List[U8], count: I64) -> List[U8] {
+	let out: List[U8] = []
+	let keep = src.Len() - count
+	var i: I64 = 0
+	for i < keep {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun AssertLimitErr[T](t: ^testing.Test, res: Result[T, String], label: String) {
+	match res {
+		.Ok(_) => t.Fail("expected output-limit error for " + label + ", but got Ok")
+		.Err(e) => {
+			if e != "gzip: decompressed output exceeds configured limit" {
+				t.Fail("expected output-limit error for " + label + ", got: " + e)
+			}
+		}
+	}
+}
+
 @Test
 fun TestCrc32AndAdler32Vectors(t: ^testing.Test) {
 	let empty: List[U8] = []
@@ -729,6 +751,205 @@ fun TestMultiMemberTruncationCrcMismatchAndOptionalHeaders(t: ^testing.Test) {
 		AssertIsErr(t, GzipDecompress(trunc), "truncated gzip trailer")
 		trim += 1
 	}
+}
+
+@Test
+fun TestBoundedDecompressExactLimitsAndRoundtrips(t: ^testing.Test) {
+	// Empty payloads succeed even with a zero-byte output cap in all three formats.
+	let empty: List[U8] = []
+	let emptyDef = DeflateCompress(empty)
+	let emptyZ = ZlibCompress(empty)
+	let emptyGz = GzipCompress(empty)
+	match DeflateDecompressWithLimit(emptyDef, 0) {
+		.Ok(b) => t.Equal(b.Len(), 0)
+		.Err(e) => t.Fail("DeflateDecompressWithLimit empty failed: " + e)
+	}
+	match ZlibDecompressWithLimit(emptyZ, 0) {
+		.Ok(b) => t.Equal(b.Len(), 0)
+		.Err(e) => t.Fail("ZlibDecompressWithLimit empty failed: " + e)
+	}
+	match GzipDecompressWithLimit(emptyGz, 0) {
+		.Ok(b) => t.Equal(b.Len(), 0)
+		.Err(e) => t.Fail("GzipDecompressWithLimit empty failed: " + e)
+	}
+
+	// Binary payload round-trips at stored/fixed/dynamic-capable levels: exact limit succeeds, limit-1 fails.
+	let all256 = All256Bytes()
+	let payload: List[U8] = []
+	var rep: I64 = 0
+	for rep < 3 {
+		for b in all256 {
+			payload.Push(b)
+		}
+		rep += 1
+	}
+	let n = payload.Len()
+	for lvl in [0, 1, 6, 9] {
+		let d = DeflateCompressLevel(payload, lvl)
+		match DeflateDecompressWithLimit(d, n) {
+			.Ok(b) => t.Assert(EqualBytes(b, payload))
+			.Err(e) => t.Fail("DeflateDecompressWithLimit exact failed at level " + I64ToString(lvl) + ": " + e)
+		}
+		AssertLimitErr(t, DeflateDecompressWithLimit(d, n - 1), "deflate level " + I64ToString(lvl))
+
+		let z = ZlibCompressLevel(payload, lvl)
+		match ZlibDecompressWithLimit(z, n) {
+			.Ok(b) => t.Assert(EqualBytes(b, payload))
+			.Err(e) => t.Fail("ZlibDecompressWithLimit exact failed at level " + I64ToString(lvl) + ": " + e)
+		}
+		AssertLimitErr(t, ZlibDecompressWithLimit(z, n - 1), "zlib level " + I64ToString(lvl))
+
+		let g = GzipCompressLevel(payload, lvl)
+		match GzipDecompressWithLimit(g, n) {
+			.Ok(b) => t.Assert(EqualBytes(b, payload))
+			.Err(e) => t.Fail("GzipDecompressWithLimit exact failed at level " + I64ToString(lvl) + ": " + e)
+		}
+		AssertLimitErr(t, GzipDecompressWithLimit(g, n - 1), "gzip level " + I64ToString(lvl))
+	}
+
+	// Negative limits are rejected up front by all three bounded decoders.
+	AssertIsErr(t, DeflateDecompressWithLimit(emptyDef, -1), "negative deflate limit")
+	AssertIsErr(t, ZlibDecompressWithLimit(emptyZ, -1), "negative zlib limit")
+	AssertIsErr(t, GzipDecompressWithLimit(emptyGz, -1), "negative gzip limit")
+
+	// Concatenated multi-member gzip streams enforce the cap over total output across all members.
+	let memberA = StringToBytes("first-member-payload-0123456789")
+	let memberB = StringToBytes("second-member-payload-abcdefghij")
+	let gzA = GzipCompress(memberA)
+	let gzB = GzipCompress(memberB)
+	let multi: List[U8] = []
+	for b in gzA {
+		multi.Push(b)
+	}
+	for b in gzB {
+		multi.Push(b)
+	}
+	let expected: List[U8] = []
+	for b in memberA {
+		expected.Push(b)
+	}
+	for b in memberB {
+		expected.Push(b)
+	}
+	match GzipDecompressWithLimit(multi, expected.Len()) {
+		.Ok(b) => t.Assert(EqualBytes(b, expected))
+		.Err(e) => t.Fail("multi-member GzipDecompressWithLimit exact failed: " + e)
+	}
+	AssertLimitErr(t, GzipDecompressWithLimit(multi, expected.Len() - 1), "multi-member gzip")
+}
+
+@Test
+fun TestBoundedDecompressRejectsBombsEarly(t: ^testing.Test) {
+	// 200,000 zeros compress to a few hundred bytes; all bounded decoders must reject at a 100-byte cap.
+	let zeros: List[U8] = []
+	var i: I64 = 0
+	for i < 200000 {
+		zeros.Push(0 as U8)
+		i += 1
+	}
+	let d = DeflateCompress(zeros)
+	let dStored = DeflateCompressLevel(zeros, 0)
+	let z = ZlibCompress(zeros)
+	let g = GzipCompress(zeros)
+	t.Assert(d.Len() < 2000)
+	t.Assert(z.Len() < 2000)
+	t.Assert(g.Len() < 2000)
+
+	AssertLimitErr(t, DeflateDecompressWithLimit(d, 100), "deflate compressed bomb")
+	AssertLimitErr(t, DeflateDecompressWithLimit(dStored, 100), "deflate stored bomb")
+	AssertLimitErr(t, ZlibDecompressWithLimit(z, 100), "zlib bomb")
+	AssertLimitErr(t, GzipDecompressWithLimit(g, 100), "gzip bomb")
+	AssertLimitErr(t, DeflateDecompressWithLimit(d, 0), "deflate zero limit")
+	AssertLimitErr(t, ZlibDecompressWithLimit(z, 0), "zlib zero limit")
+	AssertLimitErr(t, GzipDecompressWithLimit(g, 0), "gzip zero limit")
+
+	// Exact cap at full expansion still succeeds for all three formats.
+	match DeflateDecompressWithLimit(d, zeros.Len()) {
+		.Ok(b) => t.Equal(b.Len(), zeros.Len())
+		.Err(e) => t.Fail("deflate exact bomb bound failed: " + e)
+	}
+	match ZlibDecompressWithLimit(z, zeros.Len()) {
+		.Ok(b) => t.Equal(b.Len(), zeros.Len())
+		.Err(e) => t.Fail("zlib exact bomb bound failed: " + e)
+	}
+	match GzipDecompressWithLimit(g, zeros.Len()) {
+		.Ok(b) => t.Equal(b.Len(), zeros.Len())
+		.Err(e) => t.Fail("gzip exact bomb bound failed: " + e)
+	}
+}
+
+@Test
+fun TestBoundedDecompressErrorsEmptyTruncatedCorrupt(t: ^testing.Test) {
+	let empty: List[U8] = []
+	AssertIsErr(t, DeflateDecompressWithLimit(empty, 1024), "empty deflate stream bounded")
+	AssertIsErr(t, ZlibDecompressWithLimit(empty, 1024), "empty zlib stream bounded")
+	AssertIsErr(t, GzipDecompressWithLimit(empty, 1024), "empty gzip stream bounded")
+
+	let payload = StringToBytes("bounded error-path payload for truncated and corrupt streams")
+	let d = DeflateCompress(payload)
+	let z = ZlibCompress(payload)
+	let g = GzipCompress(payload)
+
+	// Truncated streams.
+	AssertIsErr(t, DeflateDecompressWithLimit(DropTail(d, 2), 4096), "truncated deflate stream bounded")
+	AssertIsErr(t, ZlibDecompressWithLimit(DropTail(z, 2), 4096), "truncated zlib Adler trailer bounded")
+	AssertIsErr(t, GzipDecompressWithLimit(DropTail(g, 4), 4096), "truncated gzip trailer bounded")
+
+	// Corrupt streams.
+	AssertIsErr(t, DeflateDecompressWithLimit([0x07 as U8], 4096), "reserved deflate BTYPE bounded")
+	let badAdler = CloneByteList(z)
+	let lastZ = badAdler.Len() - 1
+	badAdler.Set(lastZ, (badAdler[lastZ] as I64 ^ 0xFF) as U8)
+	AssertIsErr(t, ZlibDecompressWithLimit(badAdler, 4096), "corrupt zlib Adler bounded")
+	let trailingZ = CloneByteList(z)
+	trailingZ.Push(0xAA as U8)
+	AssertIsErr(t, ZlibDecompressWithLimit(trailingZ, 4096), "trailing zlib byte bounded")
+
+	let badMagic = CloneByteList(g)
+	badMagic.Set(0, 0x1E as U8)
+	AssertIsErr(t, GzipDecompressWithLimit(badMagic, 4096), "corrupt gzip magic bounded")
+	let badCrc = CloneByteList(g)
+	let crcPos = badCrc.Len() - 8
+	badCrc.Set(crcPos, (badCrc[crcPos] as I64 ^ 0x01) as U8)
+	AssertIsErr(t, GzipDecompressWithLimit(badCrc, 4096), "corrupt gzip CRC bounded")
+	let trailingGz = CloneByteList(g)
+	trailingGz.Push(0x42 as U8)
+	AssertIsErr(t, GzipDecompressWithLimit(trailingGz, 4096), "trailing gzip garbage bounded")
+
+	// Legacy unbounded decoders still reject the same malformed inputs.
+	AssertIsErr(t, DeflateDecompress(DropTail(d, 2)), "truncated deflate stream legacy")
+	AssertIsErr(t, ZlibDecompress(badAdler), "corrupt zlib Adler legacy")
+	AssertIsErr(t, GzipDecompress(badCrc), "corrupt gzip CRC legacy")
+}
+
+@Test
+fun TestCrc32RangeHelper(t: ^testing.Test) {
+	let empty: List[U8] = []
+	t.Equal(Crc32Range(empty, 0, 0), 0 as U32)
+
+	let digits = StringToBytes("123456789")
+	t.Equal(Crc32Range(digits, 0, digits.Len()), 0xCBF43926 as U32)
+	let framed = StringToBytes("pre123456789post")
+	t.Equal(Crc32Range(framed, 3, 12), 0xCBF43926 as U32)
+
+	let all = All256Bytes()
+	let part: List[U8] = []
+	var i: I64 = 17
+	for i < 200 {
+		part.Push(all[i])
+		i += 1
+	}
+	t.Equal(Crc32Range(all, 17, 200), Crc32Bytes(part))
+
+	// Out-of-range bounds are clamped; empty/reversed ranges hash zero bytes.
+	t.Equal(Crc32Range(digits, -10, 1000), Crc32(digits))
+	t.Equal(Crc32Range(digits, 8, 2), 0 as U32)
+	t.Equal(Crc32Range(digits, 100, 200), 0 as U32)
+	t.Equal(Crc32Range(digits, 5, 5), 0 as U32)
+
+	// Existing whole-buffer APIs are unchanged.
+	t.Equal(Crc32(digits), 0xCBF43926 as U32)
+	t.Equal(Crc32Bytes(digits), 0xCBF43926 as U32)
 }
 
 @Bench

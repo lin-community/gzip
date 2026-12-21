@@ -4,11 +4,12 @@ Pure-Lin RFC 1951 DEFLATE, RFC 1950 `zlib`, and RFC 1952 `gzip` compression and 
 
 ## Features
 
-- **Table-Driven Binary Checksums (`List[U8]`)**: Fast 256-entry IEEE 802.3 `Crc32` / `Crc32Bytes` and RFC 1950 `Adler32` / `Adler32Bytes` (modulo `65521`) operating directly on raw `List[U8]` slices (`0x00..0xFF` safe).
+- **Table-Driven Binary Checksums (`List[U8]`)**: Fast 256-entry IEEE 802.3 `Crc32` / `Crc32Bytes` / `Crc32Range(data, start, endExclusive)` and RFC 1950 `Adler32` / `Adler32Bytes` (modulo `65521`) operating directly on raw `List[U8]` slices (`0x00..0xFF` safe).
 - **RFC 1951 DEFLATE Decompressor (`DeflateDecompress`)**: LSB-first bit reader supporting all three block types (`BTYPE=00` stored blocks with `LEN`/`NLEN` one's-complement verification, `BTYPE=01` fixed Huffman codes, and `BTYPE=10` dynamic Huffman codes with RLE `16`/`17`/`18` and canonical table decoding), 32 KiB sliding window, overlapping RLE back-references (`dist < len`), and strict malformed-bitstream rejection.
 - **RFC 1951 DEFLATE Compressor (`DeflateCompress`, `DeflateCompressLevel`)**: Level `0` stored-block emitter (`<= 65535` bytes/block) and levels `1..9` hash-chain LZ77 match finder (`3..258` length, `1..32768` distance, lazy matching) with optimal per-block Stored / Fixed Huffman / length-limited Dynamic Huffman selection interoperable with C `zlib` and `gunzip`.
 - **RFC 1950 `zlib` Wrapper (`ZlibCompress`, `ZlibDecompress`)**: `CMF`/`FLG` modulo-31 header check, `CM=8` & `CINFO<=7` validation, `FDICT` rejection, and big-endian Adler-32 verification.
 - **RFC 1952 `gzip` Wrapper (`GzipCompress`, `GzipCompressWithMeta`, `GzipDecompress`, `GzipDecompressWithMeta`, `GzipReadHeader`)**: Full support for `GzipMetadata` (`mtime`, `filename`, `comment`, `os`), `FTEXT`/`FHCRC`/`FEXTRA`/`FNAME`/`FCOMMENT` header flags, concatenated multi-member `.gz` streams (RFC 1952 §2.2), little-endian CRC-32 and `ISIZE` (`mod 2^32`) verification, plus `GzipCompressString` and `GzipDecompressString` helpers.
+- **Bounded Decompression (`DeflateDecompressWithLimit`, `ZlibDecompressWithLimit`, `GzipDecompressWithLimit`)**: Caller-specified `maxOutput` byte caps enforced incrementally during inflation (stored blocks, literals, and LZ77 matches) so decompression bombs fail early with `"gzip: decompressed output exceeds configured limit"`. Exact-limit outputs succeed; negative limits are rejected. `DEFAULT_MAX_OUTPUT_BYTES` (256 MiB) is provided as a recommended cap for untrusted input. Legacy `DeflateDecompress` / `ZlibDecompress` / `GzipDecompress` remain unbounded for 0.1.x compatibility.
 
 ## Installation
 
@@ -60,6 +61,13 @@ pub fun Main() -> I64 {
 	if let .Err(_) = gzip.DeflateDecompress(defStream) {
 		return 1
 	}
+
+	// 4. Bounded decoding rejects oversized output (e.g. decompression bombs) early
+	let bounded = match gzip.ZlibDecompressWithLimit(zStream, gzip.DEFAULT_MAX_OUTPUT_BYTES) {
+		.Ok(b) => b
+		.Err(_) => return 1
+	}
+	Println("Decoded ${bounded.Len()} bytes with limit")
 	0
 }
 ```

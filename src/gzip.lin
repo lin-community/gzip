@@ -24,6 +24,10 @@ const GZIP_HEADER_LEN: I64 = 10
 const GZIP_TRAILER_LEN: I64 = 8
 const ZLIB_MIN_LEN: I64 = 6
 
+/// Recommended default output cap (256 MiB) for untrusted input with the `*WithLimit` decoders.
+/// Legacy decoders (`DeflateDecompress`, `ZlibDecompress`, `GzipDecompress`) remain unbounded for 0.1.x compatibility.
+pub const DEFAULT_MAX_OUTPUT_BYTES: I64 = 256 * 1024 * 1024
+
 const FTEXT: I64 = 0x01
 const FHCRC: I64 = 0x02
 const FEXTRA: I64 = 0x04
@@ -247,6 +251,28 @@ pub fun Crc32(data: List[U8]) -> U32 {
 /// Computes the table-driven IEEE 802.3 CRC-32 checksum over raw `data` bytes.
 pub fun Crc32Bytes(data: List[U8]) -> U32 {
 	Crc32(data)
+}
+
+/// Computes the table-driven IEEE 802.3 CRC-32 checksum over the range `data[start..endExclusive]`.
+/// Out-of-range bounds are clamped to the valid byte range; an empty or reversed range returns `0`.
+pub fun Crc32Range(data: List[U8], start: I64, endExclusive: I64) -> U32 {
+	let n = data.Len()
+	var s = start
+	var e = endExclusive
+	if s < 0 {
+		s = 0
+	}
+	if s > n {
+		s = n
+	}
+	if e > n {
+		e = n
+	}
+	if e < s {
+		e = s
+	}
+	let tables = GetGzipTables()
+	Crc32RangeWithTable(data, s, e, tables.crc32)
 }
 
 /// Computes the RFC 1950 Adler-32 checksum (modulo 65521) over raw `data` bytes.
@@ -558,10 +584,13 @@ def BitReader {
 		.Ok(lo | hi << 8)
 	}
 
-	fun DecodeCompressedBlock(var self, litLenDec: HuffmanDecoder, distDec: HuffmanDecoder, lenBase: List[I64], lenExtra: List[I64], distBase: List[I64], distExtra: List[I64], out: List[U8], outStart: I64) -> Unit ! String {
+	fun DecodeCompressedBlock(var self, litLenDec: HuffmanDecoder, distDec: HuffmanDecoder, lenBase: List[I64], lenExtra: List[I64], distBase: List[I64], distExtra: List[I64], out: List[U8], outStart: I64, maxOutput: I64) -> Unit ! String {
 		for true {
 			let sym = try self.DecodeHuffman(litLenDec)
 			if sym < 256 {
+				if maxOutput >= 0 && out.Len() >= maxOutput {
+					return .Err("gzip: decompressed output exceeds configured limit")
+				}
 				out.Push(sym as U8)
 			} else if sym == 256 {
 				return .Ok(.())
@@ -570,6 +599,9 @@ def BitReader {
 				let extraBits = lenExtra[lenIdx]
 				let extraVal = try self.ReadBits(extraBits)
 				let length = lenBase[lenIdx] + extraVal
+				if maxOutput >= 0 && length > maxOutput - out.Len() {
+					return .Err("gzip: decompressed output exceeds configured limit")
+				}
 
 				let distSym = try self.DecodeHuffman(distDec)
 				if distSym > 29 {
@@ -597,6 +629,10 @@ def BitReader {
 }
 
 fun DeflateDecompressInto(data: List[U8], startOffset: I64, out: List[U8]) -> I64 ! String {
+	DeflateDecompressIntoWithLimit(data, startOffset, out, -1)
+}
+
+fun DeflateDecompressIntoWithLimit(data: List[U8], startOffset: I64, out: List[U8], maxOutput: I64) -> I64 ! String {
 	if startOffset < 0 || startOffset >= data.Len() {
 		return .Err("gzip: empty or out-of-bounds deflate stream")
 	}
@@ -626,6 +662,9 @@ fun DeflateDecompressInto(data: List[U8], startOffset: I64, out: List[U8]) -> I6
 			if len ^ 0xFFFF != nlen {
 				return .Err("gzip: stored block LEN/NLEN one's-complement mismatch")
 			}
+			if maxOutput >= 0 && len > maxOutput - out.Len() {
+				return .Err("gzip: decompressed output exceeds configured limit")
+			}
 			if reader.bytePos + len > data.Len() {
 				return .Err("gzip: truncated stored block payload")
 			}
@@ -636,7 +675,7 @@ fun DeflateDecompressInto(data: List[U8], startOffset: I64, out: List[U8]) -> I6
 			}
 			reader.bytePos += len
 		} else if btype == 1 {
-			try reader.DecodeCompressedBlock(tables.fixedLitDec, tables.fixedDistDec, lenBase, lenExtra, distBase, distExtra, out, outStart)
+			try reader.DecodeCompressedBlock(tables.fixedLitDec, tables.fixedDistDec, lenBase, lenExtra, distBase, distExtra, out, outStart, maxOutput)
 		} else if btype == 2 {
 			let hlit = try reader.ReadBits(5) + 257
 			let hdist = try reader.ReadBits(5) + 1
@@ -723,7 +762,7 @@ fun DeflateDecompressInto(data: List[U8], startOffset: I64, out: List[U8]) -> I6
 
 			let litLenDec = try BuildHuffmanDecoder(litLenLengths, false)
 			let distDec = try BuildHuffmanDecoder(distLengths, true)
-			try reader.DecodeCompressedBlock(litLenDec, distDec, lenBase, lenExtra, distBase, distExtra, out, outStart)
+			try reader.DecodeCompressedBlock(litLenDec, distDec, lenBase, lenExtra, distBase, distExtra, out, outStart, maxOutput)
 		} else {
 			return .Err("gzip: reserved deflate block type BTYPE=11")
 		}
@@ -734,8 +773,12 @@ fun DeflateDecompressInto(data: List[U8], startOffset: I64, out: List[U8]) -> I6
 }
 
 fun DeflateDecompressAt(data: List[U8], startOffset: I64) -> struct(List[U8], I64) ! String {
+	DeflateDecompressAtWithLimit(data, startOffset, -1)
+}
+
+fun DeflateDecompressAtWithLimit(data: List[U8], startOffset: I64, maxOutput: I64) -> struct(List[U8], I64) ! String {
 	let out: List[U8] = []
-	let nextPos = try DeflateDecompressInto(data, startOffset, out)
+	let nextPos = try DeflateDecompressIntoWithLimit(data, startOffset, out, maxOutput)
 	.Ok(.(out, nextPos))
 }
 
@@ -745,6 +788,16 @@ pub fun DeflateDecompress(data: List[U8]) -> List[U8] ! String {
 	.Ok(res.0)
 
 	// Sort active symbols by (frequency DESC, symbol ASC) so shorter code lengths go to more frequent symbols
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE bitstream, failing if decompressed output exceeds `maxOutput` bytes.
+/// The limit is enforced incrementally while inflating so decompression bombs are rejected early.
+pub fun DeflateDecompressWithLimit(data: List[U8], maxOutput: I64) -> List[U8] ! String {
+	if maxOutput < 0 {
+		return .Err("gzip: decompression output limit cannot be negative")
+	}
+	let res = try DeflateDecompressAtWithLimit(data, 0, maxOutput)
+	.Ok(res.0)
 }
 
 struct BitWriter {
@@ -1499,8 +1552,7 @@ pub fun ZlibCompress(data: List[U8]) -> List[U8] {
 	ZlibCompressLevel(data, 6)
 }
 
-/// Decompresses an RFC 1950 `zlib` stream, verifying `CMF`/`FLG` mod-31 header check, `CM=8`, `FDICT=0`, and big-endian Adler-32 trailer.
-pub fun ZlibDecompress(data: List[U8]) -> List[U8] ! String {
+fun ZlibDecompressInternal(data: List[U8], maxOutput: I64) -> List[U8] ! String {
 	if data.Len() < ZLIB_MIN_LEN { return .Err("gzip: zlib stream too short") }
 	let cmf = data[0] as I64
 	let flg = data[1] as I64
@@ -1517,7 +1569,7 @@ pub fun ZlibDecompress(data: List[U8]) -> List[U8] ! String {
 		return .Err("gzip: zlib preset dictionary (FDICT=1) is not supported")
 	}
 
-	let res = try DeflateDecompressAt(data, 2)
+	let res = try DeflateDecompressAtWithLimit(data, 2, maxOutput)
 	let out = res.0
 	let pos = res.1
 	if pos + 4 > data.Len() { return .Err("gzip: truncated zlib Adler-32 trailer") }
@@ -1535,6 +1587,20 @@ pub fun ZlibDecompress(data: List[U8]) -> List[U8] ! String {
 		return .Err("gzip: zlib Adler-32 checksum mismatch")
 	}
 	.Ok(out)
+}
+
+/// Decompresses an RFC 1950 `zlib` stream, verifying `CMF`/`FLG` mod-31 header check, `CM=8`, `FDICT=0`, and big-endian Adler-32 trailer.
+pub fun ZlibDecompress(data: List[U8]) -> List[U8] ! String {
+	ZlibDecompressInternal(data, -1)
+}
+
+/// Decompresses an RFC 1950 `zlib` stream, failing if decompressed output exceeds `maxOutput` bytes.
+/// The limit is enforced incrementally while inflating so decompression bombs are rejected early.
+pub fun ZlibDecompressWithLimit(data: List[U8], maxOutput: I64) -> List[U8] ! String {
+	if maxOutput < 0 {
+		return .Err("gzip: decompression output limit cannot be negative")
+	}
+	ZlibDecompressInternal(data, maxOutput)
 }
 
 fun WriteU32LE(out: List[U8], val: U32) {
@@ -1721,8 +1787,7 @@ pub fun GzipReadHeader(data: List[U8]) -> GzipMetadata ! String {
 	.Ok(parsed.0)
 }
 
-/// Decompresses an RFC 1952 `.gz` stream (including concatenated multi-member streams, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`, and little-endian CRC-32 + `ISIZE` mod 2^32 verification) and returns `(bytes, firstMemberMetadata)`.
-pub fun GzipDecompressWithMeta(data: List[U8]) -> struct(List[U8], GzipMetadata) ! String {
+fun GzipDecompressWithMetaInternal(data: List[U8], maxOutput: I64) -> struct(List[U8], GzipMetadata) ! String {
 	if data.Len() < GZIP_MIN_LEN { return .Err("gzip: stream too short") }
 	let crcTable = GetGzipTables().crc32
 	let totalOut: List[U8] = []
@@ -1739,7 +1804,7 @@ pub fun GzipDecompressWithMeta(data: List[U8]) -> struct(List[U8], GzipMetadata)
 		pos = hdrRes.1
 
 		let memberStart = totalOut.Len()
-		pos = try DeflateDecompressInto(data, pos, totalOut)
+		pos = try DeflateDecompressIntoWithLimit(data, pos, totalOut, maxOutput)
 		let memberLen = totalOut.Len() - memberStart
 
 		if pos + GZIP_TRAILER_LEN > data.Len() {
@@ -1760,9 +1825,24 @@ pub fun GzipDecompressWithMeta(data: List[U8]) -> struct(List[U8], GzipMetadata)
 	.Ok(.(totalOut, firstMeta))
 }
 
+/// Decompresses an RFC 1952 `.gz` stream (including concatenated multi-member streams, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`, and little-endian CRC-32 + `ISIZE` mod 2^32 verification) and returns `(bytes, firstMemberMetadata)`.
+pub fun GzipDecompressWithMeta(data: List[U8]) -> struct(List[U8], GzipMetadata) ! String {
+	GzipDecompressWithMetaInternal(data, -1)
+}
+
 /// Decompresses an RFC 1952 `.gz` stream (supporting all header flags and concatenated multi-member streams).
 pub fun GzipDecompress(data: List[U8]) -> List[U8] ! String {
 	let res = try GzipDecompressWithMeta(data)
+	.Ok(res.0)
+}
+
+/// Decompresses an RFC 1952 `.gz` stream, failing if total decompressed output across all members exceeds `maxOutput` bytes.
+/// The limit is enforced incrementally while inflating so decompression bombs are rejected early.
+pub fun GzipDecompressWithLimit(data: List[U8], maxOutput: I64) -> List[U8] ! String {
+	if maxOutput < 0 {
+		return .Err("gzip: decompression output limit cannot be negative")
+	}
+	let res = try GzipDecompressWithMetaInternal(data, maxOutput)
 	.Ok(res.0)
 }
 
