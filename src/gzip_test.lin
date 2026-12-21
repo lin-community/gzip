@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.runtime
 import std.testing
 
 fun All256Bytes() -> List[U8] {
@@ -1001,6 +1002,111 @@ fun TestSharedBytesWrappersAndLittleEndianFields(t: ^testing.Test) {
 	t.Equal(gz[n - 2] as I64, (isize >> 16 & 0xFF as U32) as I64)
 	t.Equal(gz[n - 1] as I64, (isize >> 24 & 0xFF as U32) as I64)
 	t.Assert(EqualBytes(MustGzipDecompress(t, gz), payload))
+}
+
+@Test
+fun TestTinyCompressionAllocationAndRoundTrips(t: ^testing.Test) {
+	// Warm the shared immutable gzip tables and verify a 1-byte round-trip first.
+	let single: List[U8] = [0x41 as U8]
+	let warmGz = GzipCompress(single)
+	t.Assert(EqualBytes(MustGzipDecompress(t, warmGz), single))
+
+	// Compressing a tiny payload must not allocate the full 32K-entry head/prev tables (512 KiB).
+	let before = runtime.ReadGcStats()
+	let tinyDef = DeflateCompress(single)
+	let after = runtime.ReadGcStats()
+	let allocDelta = after.totalAllocBytes - before.totalAllocBytes
+	t.Assert(allocDelta < 64 * 1024, "tiny DeflateCompress allocated too much: " + I64ToString(allocDelta) + " bytes")
+	t.Assert(tinyDef.Len() > 0)
+
+	// Tiny/edge lengths round-trip through all three formats at representative levels.
+	for n in [0, 1, 2, 3, 5, 15, 64] {
+		let payload: List[U8] = List[U8].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			payload.Push((i * 37 + 11 & 0xFF) as U8)
+			i += 1
+		}
+		for lvl in [-1, 0, 1, 6, 9] {
+			let d = DeflateCompressLevel(payload, lvl)
+			t.Assert(EqualBytes(MustDeflateDecompress(t, d), payload))
+			let z = ZlibCompressLevel(payload, lvl)
+			t.Assert(EqualBytes(MustZlibDecompress(t, z), payload))
+			let g = GzipCompressLevel(payload, lvl)
+			t.Assert(EqualBytes(MustGzipDecompress(t, g), payload))
+		}
+	}
+}
+
+@Test
+fun TestDefaultBudgetConstantAndMetaLimitApis(t: ^testing.Test) {
+	t.Assert(DEFAULT_MAX_OUTPUT_BYTES > 0, "default output budget must be positive")
+	t.Assert(DEFAULT_MAX_OUTPUT_BYTES <= 256 * 1024 * 1024, "default output budget must stay conservative")
+
+	let zeros: List[U8] = []
+	var i: I64 = 0
+	for i < 200000 {
+		zeros.Push(0 as U8)
+		i += 1
+	}
+	let g = GzipCompress(zeros)
+	t.Assert(g.Len() < 2000)
+
+	// Legacy GzipDecompress/GzipDecompressWithMeta now route through the default 256 MiB budget.
+	let legacy = MustGzipDecompress(t, g)
+	t.Equal(legacy.Len(), zeros.Len())
+
+	// Additive metadata-preserving bounded API rejects bombs early and honors exact caps.
+	AssertLimitErr(t, GzipDecompressWithMetaWithLimit(g, 100), "gzip meta limit bomb")
+	AssertIsErr(t, GzipDecompressWithMetaWithLimit(g, -1), "gzip meta negative limit")
+	match GzipDecompressWithMetaWithLimit(g, zeros.Len()) {
+		.Ok(res) => t.Equal(res.0.Len(), zeros.Len())
+		.Err(e) => t.Fail("GzipDecompressWithMetaWithLimit exact failed: " + e)
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentTablesAndCodecs(t: ^testing.Test) {
+	let payload = StringToBytes("concurrent gzip tables and codec cache exercise payload 0123456789")
+	let gz = GzipCompress(payload)
+	let tasks: List[Task[Bool]] = []
+	var worker: I64 = 0
+	for worker < 4 {
+		tasks.Push(spawn {
+			var iter: I64 = 0
+			for iter < 10 {
+				_ = Crc32(payload)
+				let z = ZlibCompress(payload)
+				match ZlibDecompress(z) {
+					.Ok(out) => {
+						if !EqualBytes(out, payload) { return false }
+					}
+					.Err(_) => {
+						return false
+					}
+				}
+				match GzipDecompress(gz) {
+					.Ok(out) => {
+						if !EqualBytes(out, payload) { return false }
+					}
+					.Err(_) => {
+						return false
+					}
+				}
+				iter += 1
+			}
+			true
+		})
+		worker += 1
+	}
+	var allOk = true
+	for task in tasks {
+		if !task.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "concurrent table/codec calls failed")
 }
 
 @Bench

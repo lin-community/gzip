@@ -1,7 +1,6 @@
 //! Pure-Lin RFC 1951 DEFLATE, RFC 1950 zlib, and RFC 1952 gzip compression and decompression library.
 
 import bytes as byteutil
-import core.atomic
 
 // RFC 1950 / RFC 1951 / RFC 1952 constants.
 const MOD_ADLER: U64 = 65521 as U64
@@ -12,6 +11,8 @@ const WINDOW_SIZE: I64 = 32768
 const WINDOW_MASK: I64 = 32767
 const HASH_SIZE: I64 = 32768
 const HASH_MASK: I64 = 32767
+const HASH_BITS: I64 = 15
+const WINDOW_BITS: I64 = 15
 const MIN_MATCH: I64 = 3
 const MAX_MATCH: I64 = 258
 const MAX_STORED_BLOCK: I64 = 65535
@@ -25,9 +26,37 @@ const GZIP_HEADER_LEN: I64 = 10
 const GZIP_TRAILER_LEN: I64 = 8
 const ZLIB_MIN_LEN: I64 = 6
 
-/// Recommended default output cap (256 MiB) for untrusted input with the `*WithLimit` decoders.
-/// Legacy decoders (`DeflateDecompress`, `ZlibDecompress`, `GzipDecompress`) remain unbounded for 0.1.x compatibility.
+/// Default decompression output cap (256 MiB) enforced by all decoders (`DeflateDecompress`,
+/// `ZlibDecompress`, `GzipDecompress`, `GzipDecompressWithMeta`, and `GzipDecompressString`).
+/// Callers that need a tighter or larger cap can use the `*WithLimit` variants.
 pub const DEFAULT_MAX_OUTPUT_BYTES: I64 = 256 * 1024 * 1024
+
+fun InitialCompressCapacity(inputLen: I64) -> I64 {
+	if inputLen < 256 {
+		inputLen + 64
+	} else if inputLen < 65536 {
+		inputLen / 2 + 64
+	} else {
+		65536
+	}
+}
+
+fun InitialDecompressCapacity(inputLen: I64, maxOutput: I64) -> I64 {
+	var cap = if inputLen < 64 {
+		inputLen + 16
+	} else if inputLen < 4096 {
+		inputLen
+	} else {
+		4096
+	}
+	if maxOutput >= 0 && cap > maxOutput {
+		cap = maxOutput
+	}
+	if cap < 0 {
+		cap = 0
+	}
+	cap
+}
 
 const FTEXT: I64 = 0x01
 const FHCRC: I64 = 0x02
@@ -97,12 +126,10 @@ struct GzipTables {
 	fixedDistDec: HuffmanDecoder
 }
 
-// Thread-safe lazy cache of the shared gzip tables, initialized once on first use.
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-029 — a module-level `Mutex[?LocalStruct]` global in a
-// dependency package gets an undersized valBuf. Keep the lock and cache as separate
-// literal-initialized globals instead.
-unsafe var gzipTablesLock: atomic.Bool = atomic.Bool.New(false)
-unsafe var gzipTablesCache: ?GzipTables = .None
+// Thread-safe lazy cache of the shared immutable gzip tables. A `Mutex[?GzipTables]` is
+// synchronized through the runtime mutex (recognized by `--race`), avoiding the
+// `core.atomic` spinlock pattern that the race detector does not recognize (LIN_ISSUES.md #ISSUE-037).
+let gzipTablesLock: Mutex[?GzipTables] = Mutex[?GzipTables].New(.None)
 
 fun BuildGzipTables() -> GzipTables {
 	let lenBase = LenBaseTable()
@@ -198,22 +225,18 @@ fun BuildGzipTables() -> GzipTables {
 }
 
 fun GetGzipTables() -> GzipTables {
-	unsafe {
-		if gzipTablesLock.CompareExchange(false, true) {
-			let cur = gzipTablesCache
-			if let .Some(t) = cur {
-				gzipTablesLock.Store(false)
-				return t
+	gzipTablesLock.With((slot) => {
+		match *slot {
+			.Some(_) => {}
+			.None => {
+				*slot = .Some(BuildGzipTables())
 			}
-			let built = BuildGzipTables()
-			gzipTablesCache = .Some(built)
-			gzipTablesLock.Store(false)
-			return built
 		}
+	})
+	match gzipTablesLock.Get() {
+		.Some(t) => t
+		.None => BuildGzipTables()
 	}
-	// Lock contended: build an independent table set for this caller rather than spinning on a
-	// cooperative lock held by another coroutine.
-	BuildGzipTables()
 }
 
 fun Crc32RangeWithTable(data: List[U8], start: I64, endExclusive: I64, table: List[U32]) -> U32 {
@@ -357,7 +380,7 @@ struct HuffmanDecoder {
 }
 
 fun BuildHuffmanDecoder(lengths: List[I64], allowEmpty: Bool) -> HuffmanDecoder ! String {
-	let blCount: List[I64] = []
+	let blCount: List[I64] = List[I64].WithCapacity(16)
 	var b: I64 = 0
 	for b <= 15 {
 		blCount.Push(0)
@@ -397,7 +420,7 @@ fun BuildHuffmanDecoder(lengths: List[I64], allowEmpty: Bool) -> HuffmanDecoder 
 	}
 	if left > 0 && totalUsed != 1 { return .Err("gzip: incomplete Huffman tree") }
 
-	let nextCode: List[I64] = []
+	let nextCode: List[I64] = List[I64].WithCapacity(16)
 	b = 0
 	for b <= 15 {
 		nextCode.Push(0)
@@ -412,7 +435,7 @@ fun BuildHuffmanDecoder(lengths: List[I64], allowEmpty: Bool) -> HuffmanDecoder 
 	}
 
 	let tableSize = 1 << maxBits
-	let table: List[I64] = []
+	let table: List[I64] = List[I64].WithCapacity(tableSize)
 	var t: I64 = 0
 	for t < tableSize {
 		table.Push(-1)
@@ -441,7 +464,7 @@ fun BuildHuffmanDecoder(lengths: List[I64], allowEmpty: Bool) -> HuffmanDecoder 
 }
 
 fun BuildCanonicalReversedCodes(lengths: List[I64]) -> List[I64] {
-	let blCount: List[I64] = []
+	let blCount: List[I64] = List[I64].WithCapacity(16)
 	var b: I64 = 0
 	for b <= 15 {
 		blCount.Push(0)
@@ -456,7 +479,7 @@ fun BuildCanonicalReversedCodes(lengths: List[I64]) -> List[I64] {
 		i += 1
 	}
 
-	let nextCode: List[I64] = []
+	let nextCode: List[I64] = List[I64].WithCapacity(16)
 	b = 0
 	for b <= 15 {
 		nextCode.Push(0)
@@ -470,7 +493,7 @@ fun BuildCanonicalReversedCodes(lengths: List[I64]) -> List[I64] {
 		bits += 1
 	}
 
-	let revCodes: List[I64] = []
+	let revCodes: List[I64] = List[I64].WithCapacity(lengths.Len())
 	i = 0
 	for i < lengths.Len() {
 		let len = lengths[i]
@@ -653,11 +676,9 @@ fun DeflateDecompressIntoWithLimit(data: List[U8], startOffset: I64, out: List[U
 			if reader.bytePos + len > data.Len() {
 				return .Err("gzip: truncated stored block payload")
 			}
-			var i: I64 = 0
-			for i < len {
-				out.Push(data[reader.bytePos + i])
-				i += 1
-			}
+			let storedStart = reader.bytePos
+			out.Reserve(len)
+			out.AppendSlice(data[storedStart..storedStart + len])
 			reader.bytePos += len
 		} else if btype == 1 {
 			try reader.DecodeCompressedBlock(tables.fixedLitDec, tables.fixedDistDec, lenBase, lenExtra, distBase, distExtra, out, outStart, maxOutput)
@@ -762,14 +783,16 @@ fun DeflateDecompressAt(data: List[U8], startOffset: I64) -> struct(List[U8], I6
 }
 
 fun DeflateDecompressAtWithLimit(data: List[U8], startOffset: I64, maxOutput: I64) -> struct(List[U8], I64) ! String {
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(InitialDecompressCapacity(data.Len(), maxOutput))
 	let nextPos = try DeflateDecompressIntoWithLimit(data, startOffset, out, maxOutput)
 	.Ok(.(out, nextPos))
 }
 
 /// Decompresses a raw RFC 1951 DEFLATE bitstream into uncompressed bytes.
+/// Applies the default `DEFAULT_MAX_OUTPUT_BYTES` (256 MiB) cap; use `DeflateDecompressWithLimit`
+/// to choose an explicit limit.
 pub fun DeflateDecompress(data: List[U8]) -> List[U8] ! String {
-	let res = try DeflateDecompressAt(data, 0)
+	let res = try DeflateDecompressAtWithLimit(data, 0, DEFAULT_MAX_OUTPUT_BYTES)
 	.Ok(res.0)
 
 	// Sort active symbols by (frequency DESC, symbol ASC) so shorter code lengths go to more frequent symbols
@@ -795,7 +818,7 @@ struct BitWriter {
 
 def BitWriter {
 	fun New() -> BitWriter {
-		let empty: List[U8] = []
+		let empty: List[U8] = List[U8].WithCapacity(64)
 		BitWriter{ out: empty; bitBuf: 0 as U64; bitCount: 0 }
 	}
 
@@ -866,10 +889,10 @@ fun EncodeDistanceFast(dist: I64, tables: GzipTables) -> struct(I64, I64, I64) {
 }
 
 fun EnsureAtLeastTwoSymbols(freqs: List[I64]) -> List[I64] {
-	let out: List[I64] = []
+	let out: List[I64] = List[I64].WithCapacity(freqs.Len())
+	out.AppendAll(freqs)
 	var used: I64 = 0
 	for f in freqs {
-		out.Push(f)
 		if f > 0 {
 			used += 1
 		}
@@ -887,15 +910,15 @@ fun EnsureAtLeastTwoSymbols(freqs: List[I64]) -> List[I64] {
 
 fun BuildLimitedCodeLengths(freqs: List[I64], maxBits: I64) -> List[I64] {
 	let n = freqs.Len()
-	let lengths: List[I64] = []
+	let lengths: List[I64] = List[I64].WithCapacity(n)
 	var i: I64 = 0
 	for i < n {
 		lengths.Push(0)
 		i += 1
 	}
 
-	let activeSyms: List[I64] = []
-	let activeFreqs: List[I64] = []
+	let activeSyms: List[I64] = List[I64].WithCapacity(n)
+	let activeFreqs: List[I64] = List[I64].WithCapacity(n)
 	i = 0
 	for i < n {
 		if freqs[i] > 0 {
@@ -912,10 +935,10 @@ fun BuildLimitedCodeLengths(freqs: List[I64], maxBits: I64) -> List[I64] {
 		return lengths
 	}
 
-	let nodeFreq: List[I64] = []
-	let nodeLeft: List[I64] = []
-	let nodeRight: List[I64] = []
-	let alive: List[Bool] = []
+	let nodeFreq: List[I64] = List[I64].WithCapacity(m * 2)
+	let nodeLeft: List[I64] = List[I64].WithCapacity(m * 2)
+	let nodeRight: List[I64] = List[I64].WithCapacity(m * 2)
+	let alive: List[Bool] = List[Bool].WithCapacity(m * 2)
 	i = 0
 	for i < m {
 		nodeFreq.Push(activeFreqs[i])
@@ -951,7 +974,7 @@ fun BuildLimitedCodeLengths(freqs: List[I64], maxBits: I64) -> List[I64] {
 	}
 
 	let totalNodes = nodeFreq.Len()
-	let nodeDepth: List[I64] = []
+	let nodeDepth: List[I64] = List[I64].WithCapacity(totalNodes)
 	i = 0
 	for i < totalNodes {
 		nodeDepth.Push(0)
@@ -965,7 +988,7 @@ fun BuildLimitedCodeLengths(freqs: List[I64], maxBits: I64) -> List[I64] {
 		idx -= 1
 	}
 
-	let blCount: List[I64] = []
+	let blCount: List[I64] = List[I64].WithCapacity(maxBits + 1)
 	var b: I64 = 0
 	for b <= maxBits {
 		blCount.Push(0)
@@ -999,7 +1022,7 @@ fun BuildLimitedCodeLengths(freqs: List[I64], maxBits: I64) -> List[I64] {
 		overflow -= 1
 	}
 
-	let order: List[I64] = []
+	let order: List[I64] = List[I64].WithCapacity(m)
 	i = 0
 	for i < m {
 		order.Push(i)
@@ -1042,8 +1065,8 @@ fun BuildLimitedCodeLengths(freqs: List[I64], maxBits: I64) -> List[I64] {
 }
 
 fun EncodeCodeLengthRle(combined: List[I64]) -> List[RleToken] {
-	let tokens: List[RleToken] = []
 	let n = combined.Len()
+	let tokens: List[RleToken] = List[RleToken].WithCapacity(n)
 	var i: I64 = 0
 	for i < n {
 		let val = combined[i]
@@ -1084,14 +1107,14 @@ fun EncodeCodeLengthRle(combined: List[I64]) -> List[RleToken] {
 	tokens
 }
 
-fun Hash3(data: List[U8], pos: I64) -> I64 {
+fun Hash3(data: List[U8], pos: I64, hashMask: I64) -> I64 {
 	let b0 = data[pos] as I64
 	let b1 = data[pos + 1] as I64
 	let b2 = data[pos + 2] as I64
-	(b0 << 10 ^ b1 << 5 ^ b2) * 506832829 >> 17 & HASH_MASK
+	(b0 << 10 ^ b1 << 5 ^ b2) * 506832829 >> 17 & hashMask
 }
 
-fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, headPos: I64, prev: List[I64], maxChain: I64, niceLen: I64) -> struct(I64, I64) {
+fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, headPos: I64, prev: List[I64], prevMask: I64, maxChain: I64, niceLen: I64) -> struct(I64, I64) {
 	if headPos < 0 { return .(0, 0) }
 	var maxLen = blockEnd - pos
 	if maxLen > MAX_MATCH {
@@ -1119,7 +1142,7 @@ fun FindBestMatch(data: List[U8], pos: I64, blockEnd: I64, headPos: I64, prev: L
 				if bestLen >= maxLen || bestLen >= niceLen { break }
 			}
 		}
-		let nextCand = prev[cand & WINDOW_MASK]
+		let nextCand = prev[cand & prevMask]
 		if nextCand >= cand { break }
 		cand = nextCand
 		chain -= 1
@@ -1142,6 +1165,8 @@ fun WriteStoredBlocksInto(data: List[U8], out: List[U8]) {
 		return
 	}
 
+	let blockCount = (data.Len() + MAX_STORED_BLOCK - 1) / MAX_STORED_BLOCK
+	out.Reserve(data.Len() + blockCount * 5)
 	var off: I64 = 0
 	for off < data.Len() {
 		var chunkLen = data.Len() - off
@@ -1153,11 +1178,7 @@ fun WriteStoredBlocksInto(data: List[U8], out: List[U8]) {
 		writer.WriteBits(0, 2)
 		writer.WriteAlignedU16LE(chunkLen)
 		writer.WriteAlignedU16LE(chunkLen ^ 0xFFFF)
-		var i: I64 = 0
-		for i < chunkLen {
-			writer.out.Push(data[off + i])
-			i += 1
-		}
+		writer.out.AppendSlice(data[off..off + chunkLen])
 		off += chunkLen
 	}
 }
@@ -1202,15 +1223,37 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 		useLazy = true
 	}
 
-	let head: List[I64] = []
+	// Scale the LZ hash-chain tables to the input size so tiny payloads do not allocate the
+	// full 32K-entry head/prev tables (512 KiB) per call. For large inputs the tables still
+	// cover the full RFC 1951 32 KiB window and 15-bit hash space.
+	let dataLen = data.Len()
+	var hashSize: I64 = 0
+	var hashMask: I64 = 0
+	var prevSize: I64 = 0
+	var prevMask: I64 = 0
+	if dataLen >= MIN_MATCH {
+		var hashBits: I64 = 1
+		for hashBits < HASH_BITS && 1 << hashBits < dataLen {
+			hashBits += 1
+		}
+		hashSize = 1 << hashBits
+		hashMask = hashSize - 1
+		var winBits: I64 = 1
+		for winBits < WINDOW_BITS && 1 << winBits < dataLen {
+			winBits += 1
+		}
+		prevSize = 1 << winBits
+		prevMask = prevSize - 1
+	}
+	let head: List[I64] = List[I64].WithCapacity(hashSize)
 	var hi: I64 = 0
-	for hi < HASH_SIZE {
+	for hi < hashSize {
 		head.Push(-1)
 		hi += 1
 	}
-	let prev: List[I64] = []
+	let prev: List[I64] = List[I64].WithCapacity(prevSize)
 	var pi: I64 = 0
-	for pi < WINDOW_SIZE {
+	for pi < prevSize {
 		prev.Push(-1)
 		pi += 1
 	}
@@ -1224,14 +1267,15 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 	let fixedDistLengths = tables.fixedDistLengths
 	let fixedDistRev = tables.fixedDistRev
 
-	let tokens: List[LzToken] = []
-	let litLenFreq: List[I64] = []
+	let tokenCap = if dataLen < 1024 { dataLen } else { 1024 }
+	let tokens: List[LzToken] = List[LzToken].WithCapacity(tokenCap)
+	let litLenFreq: List[I64] = List[I64].WithCapacity(286)
 	var s: I64 = 0
 	for s < 286 {
 		litLenFreq.Push(0)
 		s += 1
 	}
-	let distFreq: List[I64] = []
+	let distFreq: List[I64] = List[I64].WithCapacity(30)
 	s = 0
 	for s < 30 {
 		distFreq.Push(0)
@@ -1265,20 +1309,20 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 			var matchLen: I64 = 0
 			var matchDist: I64 = 0
 			if pos + MIN_MATCH <= blockEnd {
-				let h = Hash3(data, pos)
+				let h = Hash3(data, pos, hashMask)
 				let prevHead = head[h]
-				prev.Set(pos & WINDOW_MASK, prevHead)
+				prev.Set(pos & prevMask, prevHead)
 				head.Set(h, pos)
-				let m = FindBestMatch(data, pos, blockEnd, prevHead, prev, maxChain, niceLen)
+				let m = FindBestMatch(data, pos, blockEnd, prevHead, prev, prevMask, maxChain, niceLen)
 				matchLen = m.0
 				matchDist = m.1
 			}
 
 			if useLazy && matchLen >= MIN_MATCH && matchLen < 32 && pos + 1 + MIN_MATCH <= blockEnd {
 				let nextPos = pos + 1
-				let hNext = Hash3(data, nextPos)
+				let hNext = Hash3(data, nextPos, hashMask)
 				let prevHeadNext = head[hNext]
-				let mNext = FindBestMatch(data, nextPos, blockEnd, prevHeadNext, prev, maxChain >> 1, niceLen)
+				let mNext = FindBestMatch(data, nextPos, blockEnd, prevHeadNext, prev, prevMask, maxChain >> 1, niceLen)
 				if mNext.0 > matchLen + 1 {
 					let lit = data[pos] as I64
 					tokens.Push(LzToken{ isMatch: false; litOrLen: lit; dist: 0 })
@@ -1299,8 +1343,8 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 				for step < matchLen {
 					let p = pos + step
 					if p + MIN_MATCH <= data.Len() {
-						let hStep = Hash3(data, p)
-						prev.Set(p & WINDOW_MASK, head[hStep])
+						let hStep = Hash3(data, p, hashMask)
+						prev.Set(p & prevMask, head[hStep])
 						head.Set(hStep, p)
 					}
 					step += 1
@@ -1352,20 +1396,12 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 			hdist -= 1
 		}
 
-		let combinedLengths: List[I64] = []
-		s = 0
-		for s < hlit {
-			combinedLengths.Push(dynLitLengths[s])
-			s += 1
-		}
-		s = 0
-		for s < hdist {
-			combinedLengths.Push(dynDistLengths[s])
-			s += 1
-		}
+		let combinedLengths: List[I64] = List[I64].WithCapacity(hlit + hdist)
+		combinedLengths.AppendSlice(dynLitLengths[0..hlit])
+		combinedLengths.AppendSlice(dynDistLengths[0..hdist])
 
 		let rleTokens = EncodeCodeLengthRle(combinedLengths)
-		let clFreq: List[I64] = []
+		let clFreq: List[I64] = List[I64].WithCapacity(19)
 		s = 0
 		for s < 19 {
 			clFreq.Push(0)
@@ -1408,11 +1444,8 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 			writer.WriteBits(0, 2)
 			writer.WriteAlignedU16LE(blockLen)
 			writer.WriteAlignedU16LE(blockLen ^ 0xFFFF)
-			var bi = blockStart
-			for bi < blockEnd {
-				writer.out.Push(data[bi])
-				bi += 1
-			}
+			writer.out.Reserve(blockLen)
+			writer.out.AppendSlice(data[blockStart..blockEnd])
 		} else if fixedBits <= dynBits {
 			writer.WriteBits(if isFinal { 1 } else { 0 }, 1)
 			writer.WriteBits(1, 2)
@@ -1483,7 +1516,7 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 
 /// Compresses raw `data` into an RFC 1951 DEFLATE bitstream at the given compression `level` (`0` = stored, `1..9` = LZ77 + Fixed/Dynamic/Stored optimal block selection, `< 0` = default level `6`).
 pub fun DeflateCompressLevel(data: List[U8], level: I64) -> List[U8] {
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(InitialCompressCapacity(data.Len()))
 	DeflateCompressLevelInto(data, level, out)
 	out
 }
@@ -1518,7 +1551,7 @@ pub fun ZlibCompressLevel(data: List[U8], level: I64) -> List[U8] {
 	let fcheck = if rem == 0 { 0 } else { 31 - rem }
 	let flg = flevel << 6 | fcheck
 
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(InitialCompressCapacity(data.Len()) + 6)
 	out.Push(cmf as U8)
 	out.Push(flg as U8)
 
@@ -1575,8 +1608,9 @@ fun ZlibDecompressInternal(data: List[U8], maxOutput: I64) -> List[U8] ! String 
 }
 
 /// Decompresses an RFC 1950 `zlib` stream, verifying `CMF`/`FLG` mod-31 header check, `CM=8`, `FDICT=0`, and big-endian Adler-32 trailer.
+/// Applies the default `DEFAULT_MAX_OUTPUT_BYTES` (256 MiB) cap; use `ZlibDecompressWithLimit` to choose an explicit limit.
 pub fun ZlibDecompress(data: List[U8]) -> List[U8] ! String {
-	ZlibDecompressInternal(data, -1)
+	ZlibDecompressInternal(data, DEFAULT_MAX_OUTPUT_BYTES)
 }
 
 /// Decompresses an RFC 1950 `zlib` stream, failing if decompressed output exceeds `maxOutput` bytes.
@@ -1649,7 +1683,8 @@ pub fun GzipCompressWithMetaLevel(data: List[U8], meta: GzipMetadata, level: I64
 		xfl = 4 as U8
 	}
 
-	let out: List[U8] = []
+	let initialCap = InitialCompressCapacity(data.Len()) + GZIP_HEADER_LEN + GZIP_TRAILER_LEN + 2 + meta.filename.Len() + meta.comment.Len()
+	let out: List[U8] = List[U8].WithCapacity(initialCap)
 	out.Push(GZIP_ID1)
 	out.Push(GZIP_ID2)
 	out.Push(GZIP_CM_DEFLATE)
@@ -1774,7 +1809,7 @@ pub fun GzipReadHeader(data: List[U8]) -> GzipMetadata ! String {
 fun GzipDecompressWithMetaInternal(data: List[U8], maxOutput: I64) -> struct(List[U8], GzipMetadata) ! String {
 	if data.Len() < GZIP_MIN_LEN { return .Err("gzip: stream too short") }
 	let crcTable = GetGzipTables().crc32
-	let totalOut: List[U8] = []
+	let totalOut: List[U8] = List[U8].WithCapacity(InitialDecompressCapacity(data.Len(), maxOutput))
 	var firstMeta = GzipMetadata{}
 	var isFirst = true
 	var pos: I64 = 0
@@ -1810,8 +1845,18 @@ fun GzipDecompressWithMetaInternal(data: List[U8], maxOutput: I64) -> struct(Lis
 }
 
 /// Decompresses an RFC 1952 `.gz` stream (including concatenated multi-member streams, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`, and little-endian CRC-32 + `ISIZE` mod 2^32 verification) and returns `(bytes, firstMemberMetadata)`.
+/// Applies the default `DEFAULT_MAX_OUTPUT_BYTES` (256 MiB) cap; use `GzipDecompressWithMetaWithLimit` to choose an explicit limit.
 pub fun GzipDecompressWithMeta(data: List[U8]) -> struct(List[U8], GzipMetadata) ! String {
-	GzipDecompressWithMetaInternal(data, -1)
+	GzipDecompressWithMetaInternal(data, DEFAULT_MAX_OUTPUT_BYTES)
+}
+
+/// Decompresses an RFC 1952 `.gz` stream like `GzipDecompressWithMeta`, failing if total decompressed
+/// output across all members exceeds `maxOutput` bytes.
+pub fun GzipDecompressWithMetaWithLimit(data: List[U8], maxOutput: I64) -> struct(List[U8], GzipMetadata) ! String {
+	if maxOutput < 0 {
+		return .Err("gzip: decompression output limit cannot be negative")
+	}
+	GzipDecompressWithMetaInternal(data, maxOutput)
 }
 
 /// Decompresses an RFC 1952 `.gz` stream (supporting all header flags and concatenated multi-member streams).
