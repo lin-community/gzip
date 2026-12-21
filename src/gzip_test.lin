@@ -952,6 +952,57 @@ fun TestCrc32RangeHelper(t: ^testing.Test) {
 	t.Equal(Crc32Bytes(digits), 0xCBF43926 as U32)
 }
 
+@Test
+fun TestSharedBytesWrappersAndLittleEndianFields(t: ^testing.Test) {
+	// StringToBytes / BytesToString preserve raw 0x00..0xFF bytes through the shared wrappers.
+	let empty: List[U8] = []
+	let raw: List[U8] = [0x00 as U8, 0x80 as U8, 0xFF as U8, 0x41 as U8, 0x7F as U8]
+	let rawStr = BytesToString(raw)
+	t.Equal(rawStr.Len(), 5)
+	t.Assert(EqualBytes(StringToBytes(rawStr), raw))
+	t.Equal(BytesToString(empty), "")
+
+	// EqualBytes covers empty, equal-content, different-length, and last-byte mismatch cases.
+	t.Assert(EqualBytes(empty, empty))
+	t.Assert(EqualBytes(raw, CloneByteList(raw)))
+	t.Assert(!EqualBytes(raw, [0x00 as U8, 0x80 as U8, 0xFF as U8]))
+	let diffTail = CloneByteList(raw)
+	diffTail.Set(4, 0x7E as U8)
+	t.Assert(!EqualBytes(raw, diffTail))
+
+	// RFC 1952 header mtime and trailer CRC/ISIZE stay little-endian via shared endian helpers.
+	let payload = StringToBytes("endian reuse test payload")
+	let meta = GzipMetadata{
+		mtime: 0x12345678 as U32
+		filename: ""
+		comment: ""
+		os: 3 as U8
+	}
+	let gz = GzipCompressWithMetaLevel(payload, meta, 6)
+	t.Equal(gz[4] as I64, 0x78)
+	t.Equal(gz[5] as I64, 0x56)
+	t.Equal(gz[6] as I64, 0x34)
+	t.Equal(gz[7] as I64, 0x12)
+	match GzipReadHeader(gz) {
+		.Ok(hdr) => t.Equal(hdr.mtime, 0x12345678 as U32)
+		.Err(e) => t.Fail("GzipReadHeader failed for endian header test: " + e)
+	}
+
+	let n = gz.Len()
+	let crc = Crc32(payload)
+	let isize = payload.Len() as U32
+	t.Assert(n >= 18)
+	t.Equal(gz[n - 8] as I64, (crc & 0xFF as U32) as I64)
+	t.Equal(gz[n - 7] as I64, (crc >> 8 & 0xFF as U32) as I64)
+	t.Equal(gz[n - 6] as I64, (crc >> 16 & 0xFF as U32) as I64)
+	t.Equal(gz[n - 5] as I64, (crc >> 24 & 0xFF as U32) as I64)
+	t.Equal(gz[n - 4] as I64, (isize & 0xFF as U32) as I64)
+	t.Equal(gz[n - 3] as I64, (isize >> 8 & 0xFF as U32) as I64)
+	t.Equal(gz[n - 2] as I64, (isize >> 16 & 0xFF as U32) as I64)
+	t.Equal(gz[n - 1] as I64, (isize >> 24 & 0xFF as U32) as I64)
+	t.Assert(EqualBytes(MustGzipDecompress(t, gz), payload))
+}
+
 @Bench
 fun BenchGzipAndCrc32(b: ^testing.Bench) {
 	let chunk = StringToBytes(BuildExpectedDynamicLogText())

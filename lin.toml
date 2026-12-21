@@ -8,3 +8,4 @@ description_zh = "纯 Lin 实现的 RFC 1951 DEFLATE、RFC 1950 zlib 与 RFC 195
 license = "Apache-2.0"
 
 [dependencies]
+"lin-community/bytes" = "0.2.0"

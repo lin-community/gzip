@@ -1,5 +1,6 @@
 //! Pure-Lin RFC 1951 DEFLATE, RFC 1950 zlib, and RFC 1952 gzip compression and decompression library.
 
+import bytes as byteutil
 import core.atomic
 
 // RFC 1950 / RFC 1951 / RFC 1952 constants.
@@ -45,33 +46,17 @@ pub struct GzipMetadata {
 
 /// Converts the raw bytes of `s` into a `List[U8]`.
 pub fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
-	}
-	out
+	byteutil.FromStringBytes(s)
 }
 
 /// Builds a `String` from raw `bytes`.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	for b in bytes {
-		sb.AppendByte(b)
-	}
-	sb.Build()
+	byteutil.ToStringBytes(bytes)
 }
 
 /// Returns `true` if `a` and `b` have identical length and byte contents.
 pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
-	if a.Len() != b.Len() { return false }
-	var i: I64 = 0
-	for i < a.Len() {
-		if a[i] != b[i] { return false }
-		i += 1
-	}
-	true
+	byteutil.EqualBytes(a, b)
 }
 
 fun BuildCrc32Table() -> List[U32] {
@@ -1603,19 +1588,18 @@ pub fun ZlibDecompressWithLimit(data: List[U8], maxOutput: I64) -> List[U8] ! St
 	ZlibDecompressInternal(data, maxOutput)
 }
 
+// RFC 1952 header mtime/CRC/ISIZE fields are only touched a few times per member (cold path
+// relative to the inflate/deflate loops), so reuse the shared bounds-checked endian helpers and
+// map their error into gzip's `String` error contract instead of keeping local unchecked loops.
 fun WriteU32LE(out: List[U8], val: U32) {
-	out.Push((val & 0xFF as U32) as U8)
-	out.Push((val >> 8 & 0xFF as U32) as U8)
-	out.Push((val >> 16 & 0xFF as U32) as U8)
-	out.Push((val >> 24 & 0xFF as U32) as U8)
+	byteutil.AppendU32Le(out, val)
 }
 
-fun ReadU32LE(data: List[U8], pos: I64) -> U32 {
-	let b0 = data[pos] as U32
-	let b1 = data[pos + 1] as U32
-	let b2 = data[pos + 2] as U32
-	let b3 = data[pos + 3] as U32
-	b0 | b1 << 8 | b2 << 16 | b3 << 24
+fun ReadU32LE(data: List[U8], pos: I64) -> U32 ! String {
+	match byteutil.ReadU32Le(data, pos) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err("gzip: " + e.ToString())
+	}
 }
 
 fun HasNonNulBytes(s: String) -> Bool {
@@ -1732,7 +1716,7 @@ fun ParseGzipMemberHeader(data: List[U8], startPos: I64, crcTable: List[U32]) ->
 		return .Err("gzip: non-zero reserved gzip header flag bits")
 	}
 
-	let mtime = ReadU32LE(data, startPos + 4)
+	let mtime = try ReadU32LE(data, startPos + 4)
 	let os = data[startPos + 9]
 	var pos = startPos + GZIP_HEADER_LEN
 	var filename = ""
@@ -1810,8 +1794,8 @@ fun GzipDecompressWithMetaInternal(data: List[U8], maxOutput: I64) -> struct(Lis
 		if pos + GZIP_TRAILER_LEN > data.Len() {
 			return .Err("gzip: truncated 8-byte CRC32/ISIZE trailer")
 		}
-		let expectedCrc = ReadU32LE(data, pos)
-		let expectedISize = ReadU32LE(data, pos + 4)
+		let expectedCrc = try ReadU32LE(data, pos)
+		let expectedISize = try ReadU32LE(data, pos + 4)
 		pos += GZIP_TRAILER_LEN
 
 		let actualCrc = Crc32RangeWithTable(totalOut, memberStart, totalOut.Len(), crcTable)
