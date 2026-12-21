@@ -1,5 +1,7 @@
 //! Pure-Lin RFC 1951 DEFLATE, RFC 1950 zlib, and RFC 1952 gzip compression and decompression library.
 
+import core.atomic
+
 // RFC 1950 / RFC 1951 / RFC 1952 constants.
 const MOD_ADLER: U64 = 65521 as U64
 const ADLER_NMAX: I64 = 5552
@@ -107,7 +109,11 @@ struct GzipTables {
 }
 
 // Thread-safe lazy cache of the shared gzip tables, initialized once on first use.
-let GZIP_TABLES_CACHE: Mutex[?GzipTables] = Mutex[?GzipTables].New(Option[GzipTables].None)
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-029 — a module-level `Mutex[?LocalStruct]` global in a
+// dependency package gets an undersized valBuf. Keep the lock and cache as separate
+// literal-initialized globals instead.
+unsafe var gzipTablesLock: atomic.Bool = atomic.Bool.New(false)
+unsafe var gzipTablesCache: ?GzipTables = .None
 
 fun BuildGzipTables() -> GzipTables {
 	let lenBase = LenBaseTable()
@@ -203,19 +209,22 @@ fun BuildGzipTables() -> GzipTables {
 }
 
 fun GetGzipTables() -> GzipTables {
-	if let .Some(t) = GZIP_TABLES_CACHE.Get() {
-		return t
-	}
-	let built = BuildGzipTables()
-	GZIP_TABLES_CACHE.With((slot) => {
-		if let .None = *slot {
-			*slot = Option[GzipTables].Some(built)
+	unsafe {
+		if gzipTablesLock.CompareExchange(false, true) {
+			let cur = gzipTablesCache
+			if let .Some(t) = cur {
+				gzipTablesLock.Store(false)
+				return t
+			}
+			let built = BuildGzipTables()
+			gzipTablesCache = .Some(built)
+			gzipTablesLock.Store(false)
+			return built
 		}
-	})
-	match GZIP_TABLES_CACHE.Get() {
-		.Some(t) => t
-		.None => built
 	}
+	// Lock contended: build an independent table set for this caller rather than spinning on a
+	// cooperative lock held by another coroutine.
+	BuildGzipTables()
 }
 
 fun Crc32RangeWithTable(data: List[U8], start: I64, endExclusive: I64, table: List[U32]) -> U32 {
