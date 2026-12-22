@@ -1,0 +1,84 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchLogChunk() -> List[U8] {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < 24 {
+		let n = i
+		if n < 10 {
+			sb.Append("0${n}")
+		} else {
+			sb.Append("${n}")
+		}
+		sb.Append(": protocol=RFC1951_DEFLATE_DYNAMIC_HUFFMAN window=32768 status=READY\n")
+		i += 1
+	}
+	StringToBytes(sb.Build())
+}
+
+fun BenchLogPayload(reps: I64) -> List[U8] {
+	let chunk = BenchLogChunk()
+	let data = List[U8].WithCapacity(chunk.Len() * reps)
+	var rep: I64 = 0
+	for rep < reps {
+		data.AppendSlice(chunk.AsSlice())
+		rep += 1
+	}
+	data
+}
+
+@Bench
+fun BenchGzipAndCrc32(b: ^testing.Bench) {
+	let data = BenchLogPayload(35)
+	let compressed = GzipCompress(data)
+	let deflated = DeflateCompress(data)
+	let small = BenchLogPayload(2)
+
+	b.Run("crc32_64k", (sb) => {
+		sb.SetBytes(data.Len())
+		sb.Iter(() => { sb.Keep(Crc32(data)) })
+	})
+
+	b.Run("adler32_64k", (sb) => {
+		sb.SetBytes(data.Len())
+		sb.Iter(() => { sb.Keep(Adler32(data)) })
+	})
+
+	b.Run("gzip_compress_64k", (sb) => {
+		sb.SetBytes(data.Len())
+		sb.Iter(() => {
+			let out = GzipCompress(data)
+			sb.Keep(out.Len())
+		})
+	})
+
+	b.Run("deflate_compress_4k", (sb) => {
+		sb.SetBytes(small.Len())
+		sb.Iter(() => {
+			let out = DeflateCompress(small)
+			sb.Keep(out.Len())
+		})
+	})
+
+	b.Run("gzip_decompress_64k", (sb) => {
+		sb.SetBytes(data.Len())
+		sb.Iter(() => {
+			match GzipDecompress(compressed) {
+				.Ok(out) => sb.Keep(out.Len())
+				.Err(_) => {}
+			}
+		})
+	})
+
+	b.Run("deflate_decompress_64k", (sb) => {
+		sb.SetBytes(data.Len())
+		sb.Iter(() => {
+			match DeflateDecompress(deflated) {
+				.Ok(out) => sb.Keep(out.Len())
+				.Err(_) => {}
+			}
+		})
+	})
+}

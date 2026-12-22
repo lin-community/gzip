@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.hash
 import std.runtime
 import std.testing
 
@@ -1109,40 +1110,39 @@ fun TestConcurrentTablesAndCodecs(t: ^testing.Test) {
 	t.Assert(allOk, "concurrent table/codec calls failed")
 }
 
-@Bench
-fun BenchGzipAndCrc32(b: ^testing.Bench) {
-	let chunk = StringToBytes(BuildExpectedDynamicLogText())
-	let data: List[U8] = []
-	var rep: I64 = 0
-	for rep < 35 {
-		for ch in chunk {
-			data.Push(ch)
-		}
-		rep += 1
+fun ReferenceAdler32(data: List[U8]) -> U32 {
+	var s1: U64 = 1 as U64
+	var s2: U64 = 0 as U64
+	for b in data {
+		s1 = (s1 + b as U64) % 65521u64
+		s2 = (s2 + s1) % 65521u64
 	}
-	let compressed = GzipCompress(data)
+	(s2 << 16u64 | s1) as U32
+}
 
-	b.Run("crc32_64k", (sb) => {
-		sb.SetBytes(data.Len())
-		sb.Iter(() => { sb.Keep(Crc32(data)) })
-	})
-
-	b.Run("gzip_compress_64k", (sb) => {
-		sb.SetBytes(data.Len())
-		sb.Iter(() => {
-			let out = GzipCompress(data)
-			sb.Keep(out.Len())
-		})
-	})
-
-	b.Run("gzip_decompress_64k", (sb) => {
-		sb.SetBytes(data.Len())
-		sb.Iter(() => {
-			match GzipDecompress(compressed) {
-
-				.Ok(out) => sb.Keep(out.Len())
-				.Err(_) => {}
-			}
-		})
-	})
+@Test
+fun TestCrc32AndAdler32SliceBoundaries(t: ^testing.Test) {
+	// Exercise slicing-by-8 tails, unaligned ranges, and Adler-32 cast boundaries from 0..137 bytes.
+	var len: I64 = 0
+	for len <= 137 {
+		let data: List[U8] = List[U8].WithCapacity(len)
+		var i: I64 = 0
+		for i < len {
+			data.Push((i * 73 + 19 & 0xFF) as U8)
+			i += 1
+		}
+		let expectedCrc = hash.Crc32(data.AsSlice())
+		t.Equal(Crc32(data), expectedCrc)
+		t.Equal(Crc32Bytes(data), expectedCrc)
+		t.Equal(Crc32Range(data, 0, len), expectedCrc)
+		if len > 0 {
+			let mid = len / 2
+			t.Equal(Crc32Range(data, mid, len), hash.Crc32(data.AsSlice()[mid..len]))
+			t.Equal(Crc32Range(data, 1, len - 1), hash.Crc32(data.AsSlice()[1..len - 1]))
+			t.Equal(Crc32Range(data, len, len), 0 as U32)
+		}
+		t.Equal(Adler32(data), ReferenceAdler32(data))
+		t.Equal(Adler32Bytes(data), ReferenceAdler32(data))
+		len += 1
+	}
 }

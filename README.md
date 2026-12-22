@@ -4,8 +4,9 @@ Pure-Lin RFC 1951 DEFLATE, RFC 1950 `zlib`, and RFC 1952 `gzip` compression and 
 
 ## Features
 
-- **零第三方依赖；纯 Lin，仅依赖 lin-community 纯 Lin 包（lin-community/bytes）**: All RFC 1951/1950/1952 codec logic is implemented in pure Lin with no `std.ffi` / `@Extern` / `@Link`; raw byte/string/equality and little-endian header/trailer helpers reuse the published pure-Lin `lin-community/bytes` 0.2.0 package.
-- **Table-Driven Binary Checksums (`List[U8]`)**: Fast 256-entry IEEE 802.3 `Crc32` / `Crc32Bytes` / `Crc32Range(data, start, endExclusive)` and RFC 1950 `Adler32` / `Adler32Bytes` (modulo `65521`) operating directly on raw `List[U8]` slices (`0x00..0xFF` safe).
+- **零第三方依赖；纯 Lin，仅依赖 lin-community 纯 Lin 包（lin-community/bytes）**: All RFC 1951/1950/1952 codec logic is implemented in pure Lin with no `std.ffi` / `@Extern` / `@Link`; raw byte/string/equality helpers reuse the published pure-Lin `lin-community/bytes` 0.3.1 package, and header/trailer endian reads use `core.bits.ReadU32LE`.
+- **Zero-Allocation Checksum Kernels (`List[U8]`)**: `@NoGC` slicing-by-8 IEEE 802.3 `Crc32` / `Crc32Bytes` / `Crc32Range(data, start, endExclusive)` (8 static `.rodata` lookup tables) and `@NoGC` RFC 1950 `Adler32` / `Adler32Bytes` (modulo `65521`) operating directly on raw `List[U8]` bytes (`0x00..0xFF` safe, zero heap allocation).
+- **Static `.rodata` Huffman & Length/Distance Tables**: All RFC 1951 length/distance/base-extra tables, fixed canonical codes, and fixed Huffman decode tables live in read-only static tables with `@NoGC` bit/CRC/Adler hot kernels; dynamic code-length arrays use stack `Array[I64, N]` scratch space and streaming buffers reuse capacity via `Clear`/raw-pointer appends.
 - **RFC 1951 DEFLATE Decompressor (`DeflateDecompress`)**: LSB-first bit reader supporting all three block types (`BTYPE=00` stored blocks with `LEN`/`NLEN` one's-complement verification, `BTYPE=01` fixed Huffman codes, and `BTYPE=10` dynamic Huffman codes with RLE `16`/`17`/`18` and canonical table decoding), 32 KiB sliding window, overlapping RLE back-references (`dist < len`), and strict malformed-bitstream rejection.
 - **RFC 1951 DEFLATE Compressor (`DeflateCompress`, `DeflateCompressLevel`)**: Level `0` stored-block emitter (`<= 65535` bytes/block) and levels `1..9` hash-chain LZ77 match finder (`3..258` length, `1..32768` distance, lazy matching) with optimal per-block Stored / Fixed Huffman / length-limited Dynamic Huffman selection interoperable with C `zlib` and `gunzip`.
 - **RFC 1950 `zlib` Wrapper (`ZlibCompress`, `ZlibDecompress`)**: `CMF`/`FLG` modulo-31 header check, `CM=8` & `CINFO<=7` validation, `FDICT` rejection, and big-endian Adler-32 verification.
@@ -16,7 +17,7 @@ Pure-Lin RFC 1951 DEFLATE, RFC 1950 `zlib`, and RFC 1952 `gzip` compression and 
 
 ```toml
 [dependencies]
-"lin-community/gzip" = "0.2.2"
+"lin-community/gzip" = "0.2.3"
 ```
 
 ```bash
