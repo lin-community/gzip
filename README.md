@@ -17,7 +17,7 @@ Pure-Lin RFC 1951 DEFLATE, RFC 1950 `zlib`, and RFC 1952 `gzip` compression and 
 
 ```toml
 [dependencies]
-"lin-community/gzip" = "0.2.3"
+"lin-community/gzip" = "0.2.4"
 ```
 
 ```bash
