@@ -790,23 +790,23 @@ fun TestBoundedDecompressExactLimitsAndRoundtrips(t: ^testing.Test) {
 		let d = DeflateCompressLevel(payload, lvl)
 		match DeflateDecompressWithLimit(d, n) {
 			.Ok(b) => t.Assert(EqualBytes(b, payload))
-			.Err(e) => t.Fail("DeflateDecompressWithLimit exact failed at level " + I64ToString(lvl) + ": " + e)
+			.Err(e) => t.Fail("DeflateDecompressWithLimit exact failed at level " + lvl.ToString() + ": " + e)
 		}
-		AssertLimitErr(t, DeflateDecompressWithLimit(d, n - 1), "deflate level " + I64ToString(lvl))
+		AssertLimitErr(t, DeflateDecompressWithLimit(d, n - 1), "deflate level " + lvl.ToString())
 
 		let z = ZlibCompressLevel(payload, lvl)
 		match ZlibDecompressWithLimit(z, n) {
 			.Ok(b) => t.Assert(EqualBytes(b, payload))
-			.Err(e) => t.Fail("ZlibDecompressWithLimit exact failed at level " + I64ToString(lvl) + ": " + e)
+			.Err(e) => t.Fail("ZlibDecompressWithLimit exact failed at level " + lvl.ToString() + ": " + e)
 		}
-		AssertLimitErr(t, ZlibDecompressWithLimit(z, n - 1), "zlib level " + I64ToString(lvl))
+		AssertLimitErr(t, ZlibDecompressWithLimit(z, n - 1), "zlib level " + lvl.ToString())
 
 		let g = GzipCompressLevel(payload, lvl)
 		match GzipDecompressWithLimit(g, n) {
 			.Ok(b) => t.Assert(EqualBytes(b, payload))
-			.Err(e) => t.Fail("GzipDecompressWithLimit exact failed at level " + I64ToString(lvl) + ": " + e)
+			.Err(e) => t.Fail("GzipDecompressWithLimit exact failed at level " + lvl.ToString() + ": " + e)
 		}
-		AssertLimitErr(t, GzipDecompressWithLimit(g, n - 1), "gzip level " + I64ToString(lvl))
+		AssertLimitErr(t, GzipDecompressWithLimit(g, n - 1), "gzip level " + lvl.ToString())
 	}
 
 	// Negative limits are rejected up front by all three bounded decoders.
@@ -1017,7 +1017,7 @@ fun TestTinyCompressionAllocationAndRoundTrips(t: ^testing.Test) {
 	let tinyDef = DeflateCompress(single)
 	let after = runtime.ReadGcStats()
 	let allocDelta = after.totalAllocBytes - before.totalAllocBytes
-	t.Assert(allocDelta < 64 * 1024, "tiny DeflateCompress allocated too much: " + I64ToString(allocDelta) + " bytes")
+	t.Assert(allocDelta < 64 * 1024, "tiny DeflateCompress allocated too much: " + allocDelta.ToString() + " bytes")
 	t.Assert(tinyDef.Len() > 0)
 
 	// Tiny/edge lengths round-trip through all three formats at representative levels.
