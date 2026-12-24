@@ -1,0 +1,80 @@
+//! Structured error types and `*Checked` wrappers for `gzip`.
+
+pub enum GzipErrorKind {
+	Truncated
+	InvalidHeader
+	InvalidChecksum
+	InvalidStream
+	LimitExceeded
+	Io
+}
+
+def GzipErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Truncated => "truncated"
+			.InvalidHeader => "invalid_header"
+			.InvalidChecksum => "invalid_checksum"
+			.InvalidStream => "invalid_stream"
+			.LimitExceeded => "limit_exceeded"
+			.Io => "io"
+		}
+	}
+}
+
+pub struct GzipError {
+	pub kind: GzipErrorKind
+	pub message: String
+}
+
+def GzipError {
+	pub fun New(kind: GzipErrorKind, message: String) -> GzipError {
+		GzipError{ kind: kind; message: message }
+	}
+}
+
+def GzipError: ToString {
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+fun ClassifyGzipError(msg: String) -> GzipError {
+	if msg.Contains("limit") || msg.Contains("exceed") {
+		return GzipError.New(.LimitExceeded, msg)
+	}
+	if msg.Contains("CRC") || msg.Contains("ISIZE") || msg.Contains("Adler") || msg.Contains("checksum") {
+		return GzipError.New(.InvalidChecksum, msg)
+	}
+	if msg.Contains("header") || msg.Contains("magic") {
+		return GzipError.New(.InvalidHeader, msg)
+	}
+	if msg.Contains("truncated") || msg.Contains("EOF") {
+		return GzipError.New(.Truncated, msg)
+	}
+	GzipError.New(.InvalidStream, msg)
+}
+
+/// Decompresses a gzip stream with explicit `maxOutput`, returning a structured `GzipError`.
+pub fun GzipDecompressChecked(data: List[U8], maxOutput: I64) -> List[U8] ! GzipError {
+	match GzipDecompressWithLimit(data, maxOutput) {
+		.Ok(b) => .Ok(b)
+		.Err(msg) => .Err(ClassifyGzipError(msg))
+	}
+}
+
+/// Decompresses a DEFLATE stream with explicit `maxOutput`, returning a structured `GzipError`.
+pub fun DeflateDecompressChecked(data: List[U8], maxOutput: I64) -> List[U8] ! GzipError {
+	match DeflateDecompressWithLimit(data, maxOutput) {
+		.Ok(b) => .Ok(b)
+		.Err(msg) => .Err(ClassifyGzipError(msg))
+	}
+}
+
+/// Decompresses a zlib stream with explicit `maxOutput`, returning a structured `GzipError`.
+pub fun ZlibDecompressChecked(data: List[U8], maxOutput: I64) -> List[U8] ! GzipError {
+	match ZlibDecompressWithLimit(data, maxOutput) {
+		.Ok(b) => .Ok(b)
+		.Err(msg) => .Err(ClassifyGzipError(msg))
+	}
+}

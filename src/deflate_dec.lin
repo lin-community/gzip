@@ -1,0 +1,348 @@
+import bytes as byteutil
+import core.bits
+import core.mem
+
+struct BitReader {
+	data: Slice[U8]
+
+	bytePos: I64
+
+	bitBuf: U64
+
+	bitCount: I64
+}
+
+def BitReader {
+	@NoGC
+	fun New(data: Slice[U8], startOffset: I64) -> BitReader {
+		BitReader{
+			data: data
+			bytePos: startOffset
+			bitBuf: 0 as U64
+			bitCount: 0
+		}
+	}
+
+	@NoGC
+	@Inline
+	fun FillBits(var self) {
+		let n = self.data.Len()
+		if self.bitCount <= 24 && self.bytePos + 4 <= n {
+			let p = self.bytePos
+			let w: U64 = self.data[p] as U64 | self.data[p + 1] as U64 << 8u64 | self.data[p + 2] as U64 << 16u64 | self.data[p + 3] as U64 << 24u64
+			self.bitBuf = self.bitBuf | w << self.bitCount as U64
+			self.bytePos += 4
+			self.bitCount += 32
+		}
+		for self.bitCount <= 48 && self.bytePos < n {
+			self.bitBuf = self.bitBuf | self.data[self.bytePos] as U64 << self.bitCount as U64
+			self.bytePos += 1
+			self.bitCount += 8
+		}
+	}
+
+	@NoGC
+	@Inline
+	fun ReadBits(var self, n: I64) -> I64 ! String {
+		if n == 0 { return .Ok(0) }
+		self.FillBits()
+		if self.bitCount < n {
+			return .Err("gzip: unexpected end of deflate bitstream")
+		}
+		let mask: U64 = (1 as U64 << n as U64) - 1 as U64
+		let val = (self.bitBuf & mask) as I64
+		self.bitBuf = self.bitBuf >> n as U64
+		self.bitCount -= n
+		.Ok(val)
+	}
+
+	@NoGC
+	@Inline
+	fun DecodeHuffman(var self, dec: HuffmanDecoder) -> I64 ! String {
+		if dec.maxBits == 0 { return .Err("gzip: Huffman decode on empty code table") }
+		self.FillBits()
+		if self.bitCount == 0 {
+			return .Err("gzip: unexpected end of deflate bitstream")
+		}
+		let mask: U64 = (1 as U64 << dec.maxBits as U64) - 1 as U64
+		let idx = (self.bitBuf & mask) as I64
+		let entry = if dec.fixedKind == 1u8 {
+			FIXED_LIT_DEC_TABLE[idx]
+		} else if dec.fixedKind == 2u8 {
+			FIXED_DIST_DEC_TABLE[idx]
+		} else {
+			match dec.dynTable {
+				.Some(tbl) => tbl[idx]
+				.None => -1
+			}
+		}
+		if entry < 0 { return .Err("gzip: invalid Huffman code in deflate stream") }
+		let sym = entry >> 5
+		let codeLen = entry & 31
+		if codeLen > self.bitCount {
+			return .Err("gzip: truncated Huffman code at end of stream")
+		}
+		self.bitBuf = self.bitBuf >> codeLen as U64
+		self.bitCount -= codeLen
+		.Ok(sym)
+	}
+
+	@NoGC
+	fun AlignToByte(var self) {
+		let rem = self.bitCount % 8
+		if rem > 0 {
+			self.bitBuf = self.bitBuf >> rem as U64
+			self.bitCount -= rem
+		}
+		let unreadBytes = self.bitCount / 8
+		self.bytePos -= unreadBytes
+		self.bitBuf = 0 as U64
+		self.bitCount = 0
+	}
+
+	@NoGC
+	fun ReadAlignedU16LE(var self) -> I64 ! String {
+		if self.bytePos + 2 > self.data.Len() {
+			return .Err("gzip: truncated 16-bit field in deflate stream")
+		}
+		let lo = self.data[self.bytePos] as I64
+		let hi = self.data[self.bytePos + 1] as I64
+		self.bytePos += 2
+		.Ok(lo | hi << 8)
+	}
+
+	fun DecodeCompressedBlock(var self, litLenDec: HuffmanDecoder, distDec: HuffmanDecoder, out: List[U8], outStart: I64, maxOutput: I64) -> Unit ! String {
+		var outLen = out.Len()
+		var cap = out.Cap()
+		if outLen == 0 {
+			if cap <= 0 {
+				out.Reserve(64)
+				cap = out.Cap()
+			}
+			unsafe out.SetLen(1)
+		}
+		fixed (out) {
+			var dst = unsafe out.AsPtr()
+			defer {
+				unsafe out.SetLen(outLen)
+			}
+			for true {
+				let sym = try self.DecodeHuffman(litLenDec)
+				if sym < 256 {
+					if maxOutput >= 0 && outLen >= maxOutput {
+						return .Err("gzip: decompressed output exceeds configured limit")
+					}
+					if outLen >= cap {
+						unsafe out.SetLen(outLen)
+						out.Reserve(1)
+						cap = out.Cap()
+						dst = unsafe out.AsPtr()
+					}
+					unsafe {
+						dst[outLen] = sym as U8
+					}
+					outLen += 1
+				} else if sym == 256 {
+					return .Ok(.())
+				} else if sym <= 285 {
+					let lenIdx = sym - 257
+					let extraBits = LEN_EXTRA[lenIdx]
+					let extraVal = try self.ReadBits(extraBits)
+					let length = LEN_BASE[lenIdx] + extraVal
+					if maxOutput >= 0 && length > maxOutput - outLen {
+						return .Err("gzip: decompressed output exceeds configured limit")
+					}
+
+					let distSym = try self.DecodeHuffman(distDec)
+					if distSym > 29 {
+						return .Err("gzip: reserved distance symbol in deflate stream")
+					}
+					let dExtraBits = DIST_EXTRA[distSym]
+					let dExtraVal = try self.ReadBits(dExtraBits)
+					let dist = DIST_BASE[distSym] + dExtraVal
+					if dist <= 0 || dist > outLen - outStart {
+						return .Err("gzip: back-reference distance precedes start of output buffer")
+					}
+
+					if outLen + length > cap {
+						unsafe out.SetLen(outLen)
+						out.Reserve(length)
+						cap = out.Cap()
+						dst = unsafe out.AsPtr()
+					}
+					let srcIdx = outLen - dist
+					if dist == 1 {
+						unsafe {
+							mem.Set(dst + outLen, dst[srcIdx], length)
+						}
+					} else if dist >= length {
+						unsafe {
+							mem.Copy(dst + outLen, dst + srcIdx, length)
+						}
+					} else {
+						var k: I64 = 0
+						for k < length {
+							unsafe {
+								dst[outLen + k] = dst[srcIdx + k]
+							}
+							k += 1
+						}
+					}
+					outLen += length
+				} else {
+					return .Err("gzip: reserved literal/length symbol in deflate stream")
+				}
+			}
+		}
+		.Ok(.())
+	}
+}
+
+fun DeflateDecompressIntoWithLimit(data: List[U8], startOffset: I64, out: List[U8], maxOutput: I64) -> I64 ! String {
+	if startOffset < 0 || startOffset >= data.Len() {
+		return .Err("gzip: empty or out-of-bounds deflate stream")
+	}
+
+	var reader = BitReader.New(data.AsSlice(), startOffset)
+	let outStart = out.Len()
+	let fixedLitDec = FixedLitDecoder()
+	let fixedDistDec = FixedDistDecoder()
+
+	var isFinal = false
+	for !isFinal {
+		let bfinal = try reader.ReadBits(1)
+		let btype = try reader.ReadBits(2)
+		isFinal = bfinal == 1
+
+		if btype == 0 {
+			reader.AlignToByte()
+			if reader.bytePos + 4 > data.Len() {
+				return .Err("gzip: truncated stored block header")
+			}
+			let len = try reader.ReadAlignedU16LE()
+			let nlen = try reader.ReadAlignedU16LE()
+			if len ^ 0xFFFF != nlen {
+				return .Err("gzip: stored block LEN/NLEN one's-complement mismatch")
+			}
+			if maxOutput >= 0 && len > maxOutput - out.Len() {
+				return .Err("gzip: decompressed output exceeds configured limit")
+			}
+			if reader.bytePos + len > data.Len() {
+				return .Err("gzip: truncated stored block payload")
+			}
+			let storedStart = reader.bytePos
+			out.Reserve(len)
+			out.AppendSlice(data[storedStart..storedStart + len])
+			reader.bytePos += len
+		} else if btype == 1 {
+			try reader.DecodeCompressedBlock(fixedLitDec, fixedDistDec, out, outStart, maxOutput)
+		} else if btype == 2 {
+			let hlit = try reader.ReadBits(5) + 257
+			let hdist = try reader.ReadBits(5) + 1
+			let hclen = try reader.ReadBits(4) + 4
+			if hlit > 286 {
+				return .Err("gzip: invalid HLIT (> 286) in dynamic Huffman block")
+			}
+
+			var clLengths: Array[I64, 19] = Array[I64, 19].Zero()
+			var i: I64 = 0
+			for i < hclen {
+				let l = try reader.ReadBits(3)
+				clLengths.Set(CL_ORDER[i], l)
+				i += 1
+			}
+			let clDec = try BuildHuffmanDecoder(clLengths.AsSlice(), false)
+
+			let totalCodes = hlit + hdist
+			var allLengths: Array[I64, 320] = Array[I64, 320].Zero()
+			var allLen: I64 = 0
+			for allLen < totalCodes {
+				let sym = try reader.DecodeHuffman(clDec)
+				if sym <= 15 {
+					allLengths.Set(allLen, sym)
+					allLen += 1
+				} else if sym == 16 {
+					if allLen == 0 {
+						return .Err("gzip: code-length repeat symbol 16 with no previous length")
+					}
+					let rep = 3 + try reader.ReadBits(2)
+					if allLen + rep > totalCodes {
+						return .Err("gzip: code-length repeat overflows HLIT + HDIST")
+					}
+					let prev = allLengths[allLen - 1]
+					var r: I64 = 0
+					for r < rep {
+						allLengths.Set(allLen, prev)
+						allLen += 1
+						r += 1
+					}
+				} else if sym == 17 {
+					let rep = 3 + try reader.ReadBits(3)
+					if allLen + rep > totalCodes {
+						return .Err("gzip: zero repeat (17) overflows HLIT + HDIST")
+					}
+					var r: I64 = 0
+					for r < rep {
+						allLengths.Set(allLen, 0)
+						allLen += 1
+						r += 1
+					}
+				} else if sym == 18 {
+					let rep = 11 + try reader.ReadBits(7)
+					if allLen + rep > totalCodes {
+						return .Err("gzip: zero repeat (18) overflows HLIT + HDIST")
+					}
+					var r: I64 = 0
+					for r < rep {
+						allLengths.Set(allLen, 0)
+						allLen += 1
+						r += 1
+					}
+				} else {
+					return .Err("gzip: invalid code-length symbol")
+				}
+			}
+
+			let litLenLengths = allLengths.AsSlice()[0..hlit]
+			if litLenLengths[256] == 0 {
+				return .Err("gzip: dynamic Huffman block missing end-of-block symbol 256")
+			}
+			let distLengths = allLengths.AsSlice()[hlit..allLen]
+
+			let litLenDec = try BuildHuffmanDecoder(litLenLengths, false)
+			let distDec = try BuildHuffmanDecoder(distLengths, true)
+			try reader.DecodeCompressedBlock(litLenDec, distDec, out, outStart, maxOutput)
+		} else {
+			return .Err("gzip: reserved deflate block type BTYPE=11")
+		}
+	}
+
+	reader.AlignToByte()
+	.Ok(reader.bytePos)
+}
+
+fun DeflateDecompressAtWithLimit(data: List[U8], startOffset: I64, maxOutput: I64) -> struct(List[U8], I64) ! String {
+	let out: List[U8] = List[U8].WithCapacity(InitialDecompressCapacity(data.Len(), maxOutput))
+	let nextPos = try DeflateDecompressIntoWithLimit(data, startOffset, out, maxOutput)
+	.Ok(.(out, nextPos))
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE bitstream into uncompressed bytes.
+/// Applies the default `DEFAULT_MAX_OUTPUT_BYTES` (256 MiB) cap; use `DeflateDecompressWithLimit`
+/// to choose an explicit limit.
+pub fun DeflateDecompress(data: List[U8]) -> List[U8] ! String {
+	let res = try DeflateDecompressAtWithLimit(data, 0, DEFAULT_MAX_OUTPUT_BYTES)
+	.Ok(res.0)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE bitstream, failing if decompressed output exceeds `maxOutput` bytes.
+/// The limit is enforced incrementally while inflating so decompression bombs are rejected early.
+pub fun DeflateDecompressWithLimit(data: List[U8], maxOutput: I64) -> List[U8] ! String {
+	if maxOutput < 0 {
+		return .Err("gzip: decompression output limit cannot be negative")
+	}
+	let res = try DeflateDecompressAtWithLimit(data, 0, maxOutput)
+	.Ok(res.0)
+}
+
+const BITWRITER_BUF_CAP: I64 = 512

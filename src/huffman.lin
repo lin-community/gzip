@@ -1,0 +1,150 @@
+import bytes as byteutil
+import core.bits
+import core.mem
+
+// fixedKind: 0 = dynamic `dynTable`, 1 = FIXED_LIT_DEC_TABLE (.rodata), 2 = FIXED_DIST_DEC_TABLE (.rodata).
+// Zero escaping raw pointers — safe under any future moving GC.
+struct HuffmanDecoder {
+	maxBits: I64
+	fixedKind: U8
+	dynTable: ?List[I64]
+}
+
+@NoGC
+fun FixedLitDecoder() -> HuffmanDecoder {
+	HuffmanDecoder{ maxBits: 9; fixedKind: 1u8; dynTable: .None }
+}
+
+@NoGC
+fun FixedDistDecoder() -> HuffmanDecoder {
+	HuffmanDecoder{ maxBits: 5; fixedKind: 2u8; dynTable: .None }
+}
+
+fun BuildHuffmanDecoder(lengths: Slice[I64], allowEmpty: Bool) -> HuffmanDecoder ! String {
+	var blCount: Array[I64, 16] = Array[I64, 16].Zero()
+	var totalUsed: I64 = 0
+	var maxBits: I64 = 0
+	let n = lengths.Len()
+	var i: I64 = 0
+	for i < n {
+		let len = lengths[i]
+		if len < 0 || len > 15 { return .Err("gzip: Huffman code length out of range") }
+		if len > 0 {
+			blCount.Set(len, blCount[len] + 1)
+			totalUsed += 1
+			if len > maxBits {
+				maxBits = len
+			}
+		}
+		i += 1
+	}
+
+	if totalUsed == 0 {
+		if allowEmpty {
+			return .Ok(HuffmanDecoder{ maxBits: 0; fixedKind: 0u8; dynTable: .None })
+		}
+		return .Err("gzip: empty Huffman tree")
+	}
+
+	var left: I64 = 1
+	var bits: I64 = 1
+	for bits <= maxBits {
+		left = (left << 1) - blCount[bits]
+		if left < 0 { return .Err("gzip: oversubscribed Huffman tree") }
+		bits += 1
+	}
+	if left > 0 && totalUsed != 1 { return .Err("gzip: incomplete Huffman tree") }
+
+	var nextCode: Array[I64, 16] = Array[I64, 16].Zero()
+	var code: I64 = 0
+	bits = 1
+	for bits <= 15 {
+		code = code + blCount[bits - 1] << 1
+		nextCode.Set(bits, code)
+		bits += 1
+	}
+
+	let tableSize = 1 << maxBits
+	var table: List[I64] = List[I64].WithCapacity(tableSize)
+	unsafe table.SetLen(tableSize)
+	fixed (table) {
+		let tp = unsafe table.AsPtr()
+		var t: I64 = 0
+		for t < tableSize {
+			unsafe {
+				tp[t] = -1
+			}
+			t += 1
+		}
+		var sym: I64 = 0
+		for sym < n {
+			let len = lengths[sym]
+			if len > 0 {
+				let c = nextCode[len]
+				nextCode.Set(len, c + 1)
+				let rev = BitReverse(c, len)
+				let entry = sym << 5 | len
+				let step = 1 << len
+				var idx = rev
+				for idx < tableSize {
+					unsafe {
+						tp[idx] = entry
+					}
+					idx += step
+				}
+			}
+			sym += 1
+		}
+	}
+
+	.Ok(HuffmanDecoder{ maxBits: maxBits; fixedKind: 0u8; dynTable: .Some(table) })
+}
+
+fun BuildCanonicalReversedCodesSlice(lengths: Slice[I64]) -> List[I64] {
+	var blCount: Array[I64, 16] = Array[I64, 16].Zero()
+	let n = lengths.Len()
+	var i: I64 = 0
+	for i < n {
+		let len = lengths[i]
+		if len > 0 {
+			blCount.Set(len, blCount[len] + 1)
+		}
+		i += 1
+	}
+
+	var nextCode: Array[I64, 16] = Array[I64, 16].Zero()
+	var code: I64 = 0
+	var bits: I64 = 1
+	for bits <= 15 {
+		code = code + blCount[bits - 1] << 1
+		nextCode.Set(bits, code)
+		bits += 1
+	}
+
+	var revCodes: List[I64] = List[I64].WithCapacity(n)
+	unsafe revCodes.SetLen(n)
+	fixed (revCodes) {
+		let rp = unsafe revCodes.AsPtr()
+		i = 0
+		for i < n {
+			let len = lengths[i]
+			if len > 0 {
+				let c = nextCode[len]
+				nextCode.Set(len, c + 1)
+				unsafe {
+					rp[i] = BitReverse(c, len)
+				}
+			} else {
+				unsafe {
+					rp[i] = 0
+				}
+			}
+			i += 1
+		}
+	}
+	revCodes
+}
+
+fun BuildCanonicalReversedCodes(lengths: List[I64]) -> List[I64] {
+	BuildCanonicalReversedCodesSlice(lengths.AsSlice())
+}

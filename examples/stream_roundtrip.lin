@@ -1,0 +1,15 @@
+import gzip
+
+pub fun Main() -> I64 {
+	let src = "hello gzip streaming world"
+	let gz = gzip.GzipCompressString(src)
+	let out = match gzip.GzipDecompressChecked(gz, 4096) {
+		.Ok(b) => b
+		.Err(e) => {
+			Println("decompress error: " + e.ToString())
+			return 1
+		}
+	}
+	Println("raw=" + src.Len().ToString() + " gz=" + gz.Len().ToString() + " out=" + gzip.BytesToString(out))
+	0
+}

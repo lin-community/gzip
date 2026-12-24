@@ -1,6 +1,6 @@
 [package]
 name = "gzip"
-version = "0.2.5"
+version = "0.2.6"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin RFC 1951 DEFLATE, RFC 1950 zlib, and RFC 1952 gzip compression and decompression library."
@@ -8,4 +8,4 @@ description_zh = "纯 Lin 实现的 RFC 1951 DEFLATE、RFC 1950 zlib 与 RFC 195
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/bytes" = "^0.3.1"
+"lin-community/bytes" = ">=0.3.1"

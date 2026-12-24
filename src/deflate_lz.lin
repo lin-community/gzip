@@ -1,0 +1,352 @@
+import bytes as byteutil
+import core.bits
+import core.mem
+
+fun NewFilledI64List(n: I64, fillByte: U8) -> List[I64] {
+	let out: List[I64] = List[I64].WithCapacity(n)
+	if n > 0 {
+		unsafe out.SetLen(n)
+		fixed (out) {
+			let p = unsafe out.AsPtr()
+			unsafe mem.Set(p as *U8, fillByte, n * 8)
+		}
+	}
+	out
+}
+
+fun WriteStoredBlocksInto(data: List[U8], out: List[U8]) {
+	var writer = BitWriter.Into(out)
+	if data.Len() == 0 {
+		writer.WriteBits(1, 1)
+		writer.WriteBits(0, 2)
+		writer.WriteAlignedU16LE(0)
+		writer.WriteAlignedU16LE(0xFFFF)
+		return
+	}
+
+	let blockCount = (data.Len() + MAX_STORED_BLOCK - 1) / MAX_STORED_BLOCK
+	out.Reserve(data.Len() + blockCount * 5)
+	var off: I64 = 0
+	for off < data.Len() {
+		var chunkLen = data.Len() - off
+		if chunkLen > MAX_STORED_BLOCK {
+			chunkLen = MAX_STORED_BLOCK
+		}
+		let isFinal = off + chunkLen == data.Len()
+		writer.WriteBits(if isFinal { 1 } else { 0 }, 1)
+		writer.WriteBits(0, 2)
+		writer.WriteAlignedU16LE(chunkLen)
+		writer.WriteAlignedU16LE(chunkLen ^ 0xFFFF)
+		writer.AppendBytes(data[off..off + chunkLen])
+		off += chunkLen
+	}
+}
+
+@Unsafe
+fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
+	var lvl = level
+	if lvl < 0 {
+		lvl = 6
+	} else if lvl > 9 {
+		lvl = 9
+	}
+
+	if lvl == 0 {
+		WriteStoredBlocksInto(data, out)
+		return
+	}
+
+	if data.Len() == 0 {
+		out.Push(0x03 as U8)
+		out.Push(0x00 as U8)
+		return
+	}
+
+	var maxChain: I64 = 32
+	var niceLen: I64 = 128
+	var useLazy = true
+	if lvl == 1 {
+		maxChain = 4
+		niceLen = 16
+		useLazy = false
+	} else if lvl <= 3 {
+		maxChain = 12
+		niceLen = 32
+		useLazy = false
+	} else if lvl <= 6 {
+		maxChain = 32
+		niceLen = 128
+		useLazy = true
+	} else {
+		maxChain = 128
+		niceLen = 258
+		useLazy = true
+	}
+
+	// Scale the LZ hash-chain tables to the input size so tiny payloads do not allocate the
+	// full 32K-entry head/prev tables (512 KiB) per call. For large inputs the tables still
+	// cover the full RFC 1951 32 KiB window and 15-bit hash space.
+	let dataLen = data.Len()
+	var hashSize: I64 = 0
+	var hashMask: I64 = 0
+	var prevSize: I64 = 0
+	var prevMask: I64 = 0
+	if dataLen >= MIN_MATCH {
+		var hashBits: I64 = 1
+		for hashBits < HASH_BITS && 1 << hashBits < dataLen {
+			hashBits += 1
+		}
+		hashSize = 1 << hashBits
+		hashMask = hashSize - 1
+		var winBits: I64 = 1
+		for winBits < WINDOW_BITS && 1 << winBits < dataLen {
+			winBits += 1
+		}
+		prevSize = 1 << winBits
+		prevMask = prevSize - 1
+	}
+	let head = NewFilledI64List(hashSize, 0xFF as U8)
+	let prev = NewFilledI64List(prevSize, 0xFF as U8)
+
+	let tokenCap = if dataLen < 1024 { dataLen } else { 1024 }
+	let tokens: List[LzToken] = List[LzToken].WithCapacity(tokenCap)
+	let litLenFreq = NewFilledI64List(286, 0 as U8)
+	let distFreq = NewFilledI64List(30, 0 as U8)
+	var s: I64 = 0
+
+	var writer = BitWriter.Into(out)
+	var blockStart: I64 = 0
+	fixed (data, head, prev) {
+		let dataPtr = data.AsPtr()
+		let headPtr = head.AsPtr()
+		let prevPtr = prev.AsPtr()
+		for blockStart < dataLen {
+			var blockEnd = blockStart + COMPRESS_BLOCK_SIZE
+			if blockEnd > dataLen {
+				blockEnd = dataLen
+			}
+			let isFinal = blockEnd == dataLen
+
+			tokens.Clear()
+			s = 0
+			for s < 286 {
+				litLenFreq.Set(s, 0)
+				s += 1
+			}
+			s = 0
+			for s < 30 {
+				distFreq.Set(s, 0)
+				s += 1
+			}
+
+			var pos = blockStart
+			for pos < blockEnd {
+				var matchLen: I64 = 0
+				var matchDist: I64 = 0
+				if pos + MIN_MATCH <= blockEnd {
+					let h = Hash3(dataPtr, pos, hashMask)
+					let prevHead = headPtr[h]
+					prevPtr[pos & prevMask] = prevHead
+					headPtr[h] = pos
+					let m = FindBestMatch(dataPtr, pos, blockEnd, prevHead, prevPtr, prevMask, maxChain, niceLen)
+					matchLen = m.0
+					matchDist = m.1
+				}
+
+				if useLazy && matchLen >= MIN_MATCH && matchLen < 32 && pos + 1 + MIN_MATCH <= blockEnd {
+					let nextPos = pos + 1
+					let hNext = Hash3(dataPtr, nextPos, hashMask)
+					let prevHeadNext = headPtr[hNext]
+					let mNext = FindBestMatch(dataPtr, nextPos, blockEnd, prevHeadNext, prevPtr, prevMask, maxChain >> 1, niceLen)
+					if mNext.0 > matchLen + 1 {
+						let lit = dataPtr[pos] as I64
+						tokens.Push(LzToken{ isMatch: false; litOrLen: lit; dist: 0 })
+						litLenFreq.Set(lit, litLenFreq[lit] + 1)
+						pos += 1
+						continue
+					}
+				}
+
+				if matchLen >= MIN_MATCH {
+					tokens.Push(LzToken{ isMatch: true; litOrLen: matchLen; dist: matchDist })
+					let lenSym = LEN_SYM_BY_LEN[matchLen]
+					let distSym = if matchDist <= 512 { DIST_SYM_LO[matchDist - 1] } else { DIST_SYM_HI[matchDist - 1 >> 7] }
+					litLenFreq.Set(lenSym, litLenFreq[lenSym] + 1)
+					distFreq.Set(distSym, distFreq[distSym] + 1)
+
+					var step: I64 = 1
+					for step < matchLen {
+						let p = pos + step
+						if p + MIN_MATCH <= dataLen {
+							let hStep = Hash3(dataPtr, p, hashMask)
+							prevPtr[p & prevMask] = headPtr[hStep]
+							headPtr[hStep] = p
+						}
+						step += 1
+					}
+					pos += matchLen
+				} else {
+					let lit = dataPtr[pos] as I64
+					tokens.Push(LzToken{ isMatch: false; litOrLen: lit; dist: 0 })
+					litLenFreq.Set(lit, litLenFreq[lit] + 1)
+					pos += 1
+				}
+			}
+
+			litLenFreq.Set(256, 1)
+
+			let blockLen = blockEnd - blockStart
+			let bitsAfterHeader = (writer.bitCount + 3) % 8
+			let padBits = if bitsAfterHeader == 0 { 0 } else { 8 - bitsAfterHeader }
+			let storedBits = 3 + padBits + 32 + blockLen * 8
+
+			var fixedBits: I64 = 3
+			s = 0
+			for s < 286 {
+				let f = litLenFreq[s]
+				if f > 0 {
+					let extra = if s >= 257 { LEN_EXTRA[s - 257] } else { 0 }
+					fixedBits += f * (FIXED_LIT_LENGTHS[s] + extra)
+				}
+				s += 1
+			}
+			s = 0
+			for s < 30 {
+				let f = distFreq[s]
+				if f > 0 {
+					fixedBits += f * (5 + DIST_EXTRA[s])
+				}
+				s += 1
+			}
+
+			let dynLitLengths = BuildLimitedCodeLengths(litLenFreq, 15)
+			let dynDistLengths = BuildLimitedCodeLengths(distFreq, 15)
+
+			var hlit: I64 = 286
+			for hlit > 257 && dynLitLengths[hlit - 1] == 0 {
+				hlit -= 1
+			}
+			var hdist: I64 = 30
+			for hdist > 1 && dynDistLengths[hdist - 1] == 0 {
+				hdist -= 1
+			}
+
+			let combinedLengths: List[I64] = List[I64].WithCapacity(hlit + hdist)
+			combinedLengths.AppendSlice(dynLitLengths[0..hlit])
+			combinedLengths.AppendSlice(dynDistLengths[0..hdist])
+
+			let rleTokens = EncodeCodeLengthRle(combinedLengths)
+			let clFreq: List[I64] = List[I64].WithCapacity(19)
+			s = 0
+			for s < 19 {
+				clFreq.Push(0)
+				s += 1
+			}
+			for rt in rleTokens {
+				clFreq.Set(rt.sym, clFreq[rt.sym] + 1)
+			}
+			let clLengths = BuildLimitedCodeLengths(clFreq, 7)
+
+			var hclen: I64 = 19
+			for hclen > 4 && clLengths[CL_ORDER[hclen - 1]] == 0 {
+				hclen -= 1
+			}
+
+			var dynBits: I64 = 3 + 5 + 5 + 4 + hclen * 3
+			for rt in rleTokens {
+				dynBits += clLengths[rt.sym] + rt.extraBits
+			}
+			s = 0
+			for s < 286 {
+				let f = litLenFreq[s]
+				if f > 0 {
+					let extra = if s >= 257 { LEN_EXTRA[s - 257] } else { 0 }
+					dynBits += f * (dynLitLengths[s] + extra)
+				}
+				s += 1
+			}
+			s = 0
+			for s < 30 {
+				let f = distFreq[s]
+				if f > 0 {
+					dynBits += f * (dynDistLengths[s] + DIST_EXTRA[s])
+				}
+				s += 1
+			}
+
+			if storedBits <= fixedBits && storedBits <= dynBits {
+				writer.WriteBits(if isFinal { 1 } else { 0 }, 1)
+				writer.WriteBits(0, 2)
+				writer.WriteAlignedU16LE(blockLen)
+				writer.WriteAlignedU16LE(blockLen ^ 0xFFFF)
+				writer.AppendBytes(data[blockStart..blockEnd])
+			} else if fixedBits <= dynBits {
+				writer.WriteBits(if isFinal { 1 } else { 0 }, 1)
+				writer.WriteBits(1, 2)
+				for tok in tokens {
+					if tok.isMatch {
+						let le = EncodeLengthFast(tok.litOrLen)
+						let de = EncodeDistanceFast(tok.dist)
+						writer.WriteBits(FIXED_LIT_REV[le.0], FIXED_LIT_LENGTHS[le.0])
+						if le.2 > 0 {
+							writer.WriteBits(le.1, le.2)
+						}
+						writer.WriteBits(FIXED_DIST_REV[de.0], FIXED_DIST_LENGTHS[de.0])
+						if de.2 > 0 {
+							writer.WriteBits(de.1, de.2)
+						}
+					} else {
+						let lit = tok.litOrLen
+						writer.WriteBits(FIXED_LIT_REV[lit], FIXED_LIT_LENGTHS[lit])
+					}
+				}
+				writer.WriteBits(FIXED_LIT_REV[256], FIXED_LIT_LENGTHS[256])
+			} else {
+				let clRev = BuildCanonicalReversedCodes(clLengths)
+				let dynLitRev = BuildCanonicalReversedCodes(dynLitLengths)
+				let dynDistRev = BuildCanonicalReversedCodes(dynDistLengths)
+
+				writer.WriteBits(if isFinal { 1 } else { 0 }, 1)
+				writer.WriteBits(2, 2)
+				writer.WriteBits(hlit - 257, 5)
+				writer.WriteBits(hdist - 1, 5)
+				writer.WriteBits(hclen - 4, 4)
+				var ci: I64 = 0
+				for ci < hclen {
+					writer.WriteBits(clLengths[CL_ORDER[ci]], 3)
+					ci += 1
+				}
+				for rt in rleTokens {
+					writer.WriteBits(clRev[rt.sym], clLengths[rt.sym])
+					if rt.extraBits > 0 {
+						writer.WriteBits(rt.extraVal, rt.extraBits)
+					}
+				}
+				for tok in tokens {
+					if tok.isMatch {
+						let le = EncodeLengthFast(tok.litOrLen)
+						let de = EncodeDistanceFast(tok.dist)
+						writer.WriteBits(dynLitRev[le.0], dynLitLengths[le.0])
+						if le.2 > 0 {
+							writer.WriteBits(le.1, le.2)
+						}
+						writer.WriteBits(dynDistRev[de.0], dynDistLengths[de.0])
+						if de.2 > 0 {
+							writer.WriteBits(de.1, de.2)
+						}
+					} else {
+						let lit = tok.litOrLen
+						writer.WriteBits(dynLitRev[lit], dynLitLengths[lit])
+					}
+				}
+				writer.WriteBits(dynLitRev[256], dynLitLengths[256])
+			}
+
+			blockStart = blockEnd
+		}
+	}
+
+	writer.FlushToByte()
+}
+
+/// Compresses raw `data` into an RFC 1951 DEFLATE bitstream at the given compression `level` (`0` = stored, `1..9` = LZ77 + Fixed/Dynamic/Stored optimal block selection, `< 0` = default level `6`).

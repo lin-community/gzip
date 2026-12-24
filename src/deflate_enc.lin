@@ -1,0 +1,376 @@
+import bytes as byteutil
+import core.bits
+import core.mem
+
+struct BitWriter {
+	out: List[U8]
+
+	bitBuf: U64
+
+	bitCount: I64
+
+	buf: Array[U8, 512]
+
+	bufLen: I64
+}
+
+def BitWriter {
+	fun New() -> BitWriter {
+		let empty: List[U8] = List[U8].WithCapacity(64)
+		BitWriter{
+			out: empty
+			bitBuf: 0 as U64
+			bitCount: 0
+			buf: unsafe mem.Uninit[Array[U8, 512]]()
+			bufLen: 0
+		}
+	}
+
+	fun Into(out: List[U8]) -> BitWriter {
+		BitWriter{
+			out: out
+			bitBuf: 0 as U64
+			bitCount: 0
+			buf: unsafe mem.Uninit[Array[U8, 512]]()
+			bufLen: 0
+		}
+	}
+
+	fun FlushBuf(var self) {
+		if self.bufLen > 0 {
+			self.out.AppendSlice(self.buf.AsSlice()[0..self.bufLen])
+			self.bufLen = 0
+		}
+	}
+
+	fun WriteBits(var self, val: I64, n: I64) {
+		if n <= 0 { return }
+		let mask: U64 = (1 as U64 << n as U64) - 1 as U64
+		self.bitBuf = self.bitBuf | (val as U64 & mask) << self.bitCount as U64
+		self.bitCount += n
+		for self.bitCount >= 8 {
+			if self.bufLen >= BITWRITER_BUF_CAP {
+				self.FlushBuf()
+			}
+			self.buf.Set(self.bufLen, (self.bitBuf & 0xFF as U64) as U8)
+			self.bufLen += 1
+			self.bitBuf = self.bitBuf >> 8 as U64
+			self.bitCount -= 8
+		}
+	}
+
+	fun FlushToByte(var self) {
+		if self.bitCount > 0 {
+			if self.bufLen >= BITWRITER_BUF_CAP {
+				self.FlushBuf()
+			}
+			self.buf.Set(self.bufLen, (self.bitBuf & 0xFF as U64) as U8)
+			self.bufLen += 1
+			self.bitBuf = 0 as U64
+			self.bitCount = 0
+		}
+		self.FlushBuf()
+	}
+
+	fun WriteAlignedU16LE(var self, val: I64) {
+		self.FlushToByte()
+		self.out.Push((val & 0xFF) as U8)
+		self.out.Push((val >> 8 & 0xFF) as U8)
+	}
+
+	fun AppendBytes(var self, data: Slice[U8]) {
+		self.FlushToByte()
+		self.out.AppendSlice(data)
+	}
+}
+
+struct LzToken {
+	isMatch: Bool
+	litOrLen: I64
+	dist: I64
+}
+
+struct RleToken {
+	sym: I64
+	extraVal: I64
+	extraBits: I64
+}
+
+@NoGC
+@Inline
+fun EncodeLengthFast(length: I64) -> struct(I64, I64, I64) {
+	let sym = LEN_SYM_BY_LEN[length]
+	let idx = sym - 257
+	.(sym, length - LEN_BASE[idx], LEN_EXTRA[idx])
+}
+
+@NoGC
+@Inline
+fun EncodeDistanceFast(dist: I64) -> struct(I64, I64, I64) {
+	let sym = if dist <= 512 { DIST_SYM_LO[dist - 1] } else { DIST_SYM_HI[dist - 1 >> 7] }
+	.(sym, dist - DIST_BASE[sym], DIST_EXTRA[sym])
+}
+
+fun CopyI64SliceToList(items: Slice[I64]) -> List[I64] {
+	let out: List[I64] = List[I64].WithCapacity(items.Len())
+	out.AppendSlice(items)
+	out
+}
+
+fun BuildLimitedCodeLengths(freqs: List[I64], maxBits: I64) -> List[I64] {
+	let n = freqs.Len()
+	var lengths: Array[I64, 288] = Array[I64, 288].Zero()
+	var work: Array[I64, 288] = Array[I64, 288].Zero()
+	var used: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let f = freqs[i]
+		work.Set(i, f)
+		if f > 0 {
+			used += 1
+		}
+		i += 1
+	}
+	var sym: I64 = 0
+	for used < 2 && sym < n {
+		if work[sym] == 0 {
+			work.Set(sym, 1)
+			used += 1
+		}
+		sym += 1
+	}
+
+	var activeSyms: Array[I64, 288] = Array[I64, 288].Zero()
+	var activeFreqs: Array[I64, 288] = Array[I64, 288].Zero()
+	var m: I64 = 0
+	i = 0
+	for i < n {
+		let f = work[i]
+		if f > 0 {
+			activeSyms.Set(m, i)
+			activeFreqs.Set(m, f)
+			m += 1
+		}
+		i += 1
+	}
+	if m == 0 { return CopyI64SliceToList(lengths.AsSlice()[0..n]) }
+	if m == 1 {
+		lengths.Set(activeSyms[0], 1)
+		return CopyI64SliceToList(lengths.AsSlice()[0..n])
+	}
+
+	var nodeFreq: Array[I64, 576] = Array[I64, 576].Zero()
+	var nodeLeft: Array[I64, 576] = Array[I64, 576].Zero()
+	var nodeRight: Array[I64, 576] = Array[I64, 576].Zero()
+	var alive: Array[Bool, 576] = Array[Bool, 576].Zero()
+	i = 0
+	for i < m {
+		nodeFreq.Set(i, activeFreqs[i])
+		nodeLeft.Set(i, -1)
+		nodeRight.Set(i, -1)
+		alive.Set(i, true)
+		i += 1
+	}
+
+	var nodeCount = m
+	var merges: I64 = 0
+	for merges < m - 1 {
+		var best1: I64 = -1
+		var best2: I64 = -1
+		var k: I64 = 0
+		for k < nodeCount {
+			if alive[k] {
+				if best1 < 0 || nodeFreq[k] < nodeFreq[best1] {
+					best2 = best1
+					best1 = k
+				} else if best2 < 0 || nodeFreq[k] < nodeFreq[best2] {
+					best2 = k
+				}
+			}
+			k += 1
+		}
+		alive.Set(best1, false)
+		alive.Set(best2, false)
+		nodeFreq.Set(nodeCount, nodeFreq[best1] + nodeFreq[best2])
+		nodeLeft.Set(nodeCount, best1)
+		nodeRight.Set(nodeCount, best2)
+		alive.Set(nodeCount, true)
+		nodeCount += 1
+		merges += 1
+	}
+
+	var nodeDepth: Array[I64, 576] = Array[I64, 576].Zero()
+	var idx = nodeCount - 1
+	for idx >= m {
+		let d = nodeDepth[idx] + 1
+		nodeDepth.Set(nodeLeft[idx], d)
+		nodeDepth.Set(nodeRight[idx], d)
+		idx -= 1
+	}
+
+	var blCount: Array[I64, 16] = Array[I64, 16].Zero()
+	i = 0
+	for i < m {
+		var d = nodeDepth[i]
+		if d > maxBits {
+			d = maxBits
+		}
+		blCount.Set(d, blCount[d] + 1)
+		i += 1
+	}
+
+	var kraft: I64 = 0
+	var b: I64 = 1
+	for b <= maxBits {
+		kraft += blCount[b] << maxBits - b
+		b += 1
+	}
+	var overflow = kraft - (1 << maxBits)
+	for overflow > 0 {
+		var bits = maxBits - 1
+		for bits > 0 && blCount[bits] == 0 {
+			bits -= 1
+		}
+		blCount.Set(bits, blCount[bits] - 1)
+		blCount.Set(bits + 1, blCount[bits + 1] + 2)
+		blCount.Set(maxBits, blCount[maxBits] - 1)
+		overflow -= 1
+	}
+
+	var order: Array[I64, 288] = Array[I64, 288].Zero()
+	i = 0
+	for i < m {
+		order.Set(i, i)
+		i += 1
+	}
+	i = 1
+	for i < m {
+		let key = order[i]
+		let keyFreq = activeFreqs[key]
+		let keySym = activeSyms[key]
+		var j = i - 1
+		for j >= 0 {
+			let cur = order[j]
+			let curFreq = activeFreqs[cur]
+			let curSym = activeSyms[cur]
+			if curFreq < keyFreq || curFreq == keyFreq && curSym > keySym {
+				order.Set(j + 1, cur)
+				j -= 1
+			} else {
+				break
+			}
+		}
+		order.Set(j + 1, key)
+		i += 1
+	}
+
+	var pos: I64 = 0
+	b = 1
+	for b <= maxBits {
+		var count = blCount[b]
+		for count > 0 {
+			let leafIdx = order[pos]
+			lengths.Set(activeSyms[leafIdx], b)
+			pos += 1
+			count -= 1
+		}
+		b += 1
+	}
+	CopyI64SliceToList(lengths.AsSlice()[0..n])
+}
+
+fun EncodeCodeLengthRle(combined: List[I64]) -> List[RleToken] {
+	let n = combined.Len()
+	let tokens: List[RleToken] = List[RleToken].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let val = combined[i]
+		var run: I64 = 1
+		for i + run < n && combined[i + run] == val {
+			run += 1
+		}
+		if val == 0 {
+			var rem = run
+			for rem >= 11 {
+				let take = if rem > 138 { 138 } else { rem }
+				tokens.Push(RleToken{ sym: 18; extraVal: take - 11; extraBits: 7 })
+				rem -= take
+			}
+			if rem >= 3 {
+				tokens.Push(RleToken{ sym: 17; extraVal: rem - 3; extraBits: 3 })
+				rem = 0
+			}
+			for rem > 0 {
+				tokens.Push(RleToken{ sym: 0; extraVal: 0; extraBits: 0 })
+				rem -= 1
+			}
+		} else {
+			tokens.Push(RleToken{ sym: val; extraVal: 0; extraBits: 0 })
+			var rem = run - 1
+			for rem >= 3 {
+				let take = if rem > 6 { 6 } else { rem }
+				tokens.Push(RleToken{ sym: 16; extraVal: take - 3; extraBits: 2 })
+				rem -= take
+			}
+			for rem > 0 {
+				tokens.Push(RleToken{ sym: val; extraVal: 0; extraBits: 0 })
+				rem -= 1
+			}
+		}
+		i += run
+	}
+	tokens
+}
+
+@NoGC
+@Unsafe
+@Inline
+fun Hash3(data: *U8, pos: I64, hashMask: I64) -> I64 {
+	let b0 = data[pos] as I64
+	let b1 = data[pos + 1] as I64
+	let b2 = data[pos + 2] as I64
+	(b0 << 10 ^ b1 << 5 ^ b2) * 506832829 >> 17 & hashMask
+}
+
+@NoGC
+@Unsafe
+fun FindBestMatch(data: *U8, pos: I64, blockEnd: I64, headPos: I64, prev: *I64, prevMask: I64, maxChain: I64, niceLen: I64) -> struct(I64, I64) {
+	if headPos < 0 { return .(0, 0) }
+	var maxLen = blockEnd - pos
+	if maxLen > MAX_MATCH {
+		maxLen = MAX_MATCH
+	}
+	if maxLen < MIN_MATCH { return .(0, 0) }
+
+	let minCandidate = if pos > WINDOW_SIZE { pos - WINDOW_SIZE } else { 0 }
+	var bestLen: I64 = MIN_MATCH - 1
+	var bestDist: I64 = 0
+	var cand = headPos
+	var chain = maxChain
+	let b0 = data[pos]
+	let b1 = data[pos + 1]
+
+	for cand >= minCandidate && chain > 0 {
+		if data[cand + bestLen] == data[pos + bestLen] && data[cand] == b0 && data[cand + 1] == b1 {
+			var matchLen: I64 = 2
+			for matchLen < maxLen && data[cand + matchLen] == data[pos + matchLen] {
+				matchLen += 1
+			}
+			if matchLen > bestLen {
+				bestLen = matchLen
+				bestDist = pos - cand
+				if bestLen >= maxLen || bestLen >= niceLen { break }
+			}
+		}
+		let nextCand = prev[cand & prevMask]
+		if nextCand >= cand { break }
+		cand = nextCand
+		chain -= 1
+	}
+
+	if bestLen >= MIN_MATCH {
+		.(bestLen, bestDist)
+	} else {
+		.(0, 0)
+	}
+}

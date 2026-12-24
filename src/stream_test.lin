@@ -1,0 +1,94 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.io
+import std.testing
+
+struct GzMemReader {
+	data: List[U8]
+	pos: I64
+	chunk: I64
+}
+
+def GzMemReader: io.Reader {
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max <= 0 { return .Ok(0) }
+		let rem = self.data.Len() - self.pos
+		if rem <= 0 { return .Ok(0) }
+		var take = max
+		if self.chunk < take {
+			take = self.chunk
+		}
+		if rem < take {
+			take = rem
+		}
+		buf.AppendSlice(self.data.AsSlice()[self.pos..self.pos + take])
+		self.pos += take
+		.Ok(take)
+	}
+}
+
+struct GzMemWriter {
+	data: List[U8]
+}
+
+def GzMemWriter: io.Writer {
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		self.data.AppendSlice(data)
+		.Ok(data.Len())
+	}
+}
+
+@Test
+fun TestGzipStreamRoundTripAndBombLimit(t: ^testing.Test) {
+	let payload = "hello gzip streaming world! hello gzip streaming world! 1234567890"
+	var gw = GzipWriter[GzMemWriter].New(GzMemWriter{ data: [] }, 6)
+	t.Assert(gw.Write(payload.Bytes()[0..13]).IsOk(), "write part 1")
+	t.Assert(gw.Write(payload.Bytes()[13..payload.Len()]).IsOk(), "write part 2")
+	t.Assert(gw.Flush().IsOk(), "flush")
+	let w = match gw.Finish() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("finish failed: " + e.ToString())
+			return
+		}
+	}
+
+	var gr = match GzipReader[GzMemReader].New(GzMemReader{ data: w.data; pos: 0; chunk: 11 }, 4096) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("reader init failed: " + e.ToString())
+			return
+		}
+	}
+	let out: List[U8] = []
+	t.Equal(match gr.Read(out, 0) {
+		.Ok(v) => v
+		.Err(_) => -1
+	}, 0)
+	let buf = List[U8].WithCapacity(16)
+	for true {
+		buf.Clear()
+		let n = match gr.Read(buf, 13) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("read failed: " + e.ToString())
+				return
+			}
+		}
+		if n == 0 { break }
+		out.AppendSlice(buf.AsSlice()[0..n])
+	}
+	t.Assert(gr.TrailerOk(), "CRC32/ISIZE trailer must verify")
+	t.Equal(String.FromBytes(out.AsSlice()), payload)
+
+	// Gzip bomb guard: maxOutput smaller than uncompressed payload must error.
+	var bomb = match GzipReader[GzMemReader].New(GzMemReader{ data: w.data; pos: 0; chunk: 64 }, 8) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("bomb reader init: " + e.ToString())
+			return
+		}
+	}
+	let tmp: List[U8] = []
+	t.Assert(bomb.Read(tmp, 64).IsErr(), "exceeding maxOutput must fail")
+}

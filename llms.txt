@@ -1,0 +1,64 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Structured error types and `*Checked` wrappers for `gzip`.
+- `pub fun DeflateDecompress(data: List[U8]) -> Result[List[U8],String]` — Decompresses a raw RFC 1951 DEFLATE bitstream into uncompressed bytes.
+- `pub fun DeflateDecompressWithLimit(data: List[U8], maxOutput: I64) -> Result[List[U8],String]` — Decompresses a raw RFC 1951 DEFLATE bitstream, failing if decompressed output exceeds `maxOutput` bytes.
+- `pub enum GzipErrorKind { Truncated InvalidHeader InvalidChecksum InvalidStream LimitExceeded Io }`
+- `pub fun GzipErrorKind.ToString(self) -> String`
+- `pub struct GzipError { pub kind: GzipErrorKind pub message: String }`
+- `pub fun GzipError.New(kind: GzipErrorKind, message: String) -> GzipError`
+- `pub fun GzipError.ToString(self) -> String`
+- `pub fun GzipDecompressChecked(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses a gzip stream with explicit `maxOutput`, returning a structured `GzipError`.
+- `pub fun DeflateDecompressChecked(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses a DEFLATE stream with explicit `maxOutput`, returning a structured `GzipError`.
+- `pub fun ZlibDecompressChecked(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses a zlib stream with explicit `maxOutput`, returning a structured `GzipError`.
+- `pub fun DeflateCompressLevel(data: List[U8], level: I64) -> List[U8]`
+- `pub fun DeflateCompress(data: List[U8]) -> List[U8]` — Compresses raw `data` into an RFC 1951 DEFLATE bitstream using default compression level `6`.
+- `pub fun ZlibCompressLevel(data: List[U8], level: I64) -> List[U8]` — Compresses raw `data` into an RFC 1950 `zlib` stream at the specified `level`.
+- `pub fun ZlibCompress(data: List[U8]) -> List[U8]` — Compresses raw `data` into an RFC 1950 `zlib` stream using default compression level `6`.
+- `pub fun ZlibDecompress(data: List[U8]) -> Result[List[U8],String]` — Decompresses an RFC 1950 `zlib` stream, verifying `CMF`/`FLG` mod-31 header check, `CM=8`, `FDICT=0`, and big-endian Adler-32 trailer.
+- `pub fun ZlibDecompressWithLimit(data: List[U8], maxOutput: I64) -> Result[List[U8],String]` — Decompresses an RFC 1950 `zlib` stream, failing if decompressed output exceeds `maxOutput` bytes.
+- `pub fun GzipCompressWithMetaLevel(data: List[U8], meta: GzipMetadata, level: I64) -> List[U8]` — Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` and compression `level`.
+- `pub fun GzipCompressWithMeta(data: List[U8], meta: GzipMetadata) -> List[U8]` — Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` at default compression level `6`.
+- `pub fun GzipCompress(data: List[U8]) -> List[U8]` — Compresses raw `data` into an RFC 1952 `.gz` stream at default compression level `6`.
+- `pub fun GzipCompressLevel(data: List[U8], level: I64) -> List[U8]` — Compresses raw `data` into an RFC 1952 `.gz` stream at the specified `level`.
+- `pub fun GzipReadHeader(data: List[U8]) -> Result[GzipMetadata,String]` — Parses and validates the RFC 1952 header metadata of the first member in a `.gz` stream.
+- `pub fun GzipDecompressWithMeta(data: List[U8]) -> Result[AnonPos(List[U8],GzipMetadata),String]` — Decompresses an RFC 1952 `.gz` stream (including concatenated multi-member streams, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`, and little-endian CRC-32 + `ISIZE` mod 2^32 verification) and returns `(bytes, firstMemberMetadata)`.
+- `pub fun GzipDecompressWithMetaWithLimit(data: List[U8], maxOutput: I64) -> Result[AnonPos(List[U8],GzipMetadata),String]` — Decompresses an RFC 1952 `.gz` stream like `GzipDecompressWithMeta`, failing if total decompressed
+- `pub fun GzipDecompress(data: List[U8]) -> Result[List[U8],String]` — Decompresses an RFC 1952 `.gz` stream (supporting all header flags and concatenated multi-member streams).
+- `pub fun GzipDecompressWithLimit(data: List[U8], maxOutput: I64) -> Result[List[U8],String]` — Decompresses an RFC 1952 `.gz` stream, failing if total decompressed output across all members exceeds `maxOutput` bytes.
+- `pub fun GzipCompressString(s: String) -> List[U8]` — Compresses UTF-8 / raw string `s` into an RFC 1952 `.gz` byte stream.
+- `pub fun GzipDecompressString(data: List[U8]) -> Result[String,String]` — Decompresses an RFC 1952 `.gz` byte stream directly into a `String`.
+- `pub struct GzipReader[R] { /* private fields */ }` — Bounded gzip streaming reader implementing `std.io.Reader`.
+- `pub fun GzipReader.New(inner: R, maxOutput: I64) -> Result[GzipReader[R],GzipError]` — Creates a gzip streaming reader enforcing `maxOutput` bytes.
+- `pub fun GzipReader.TrailerOk(self) -> Bool` — Returns true once the full stream has been verified (CRC32 + ISIZE ok).
+- `pub fun GzipReader.Read(var self, buf: List[U8], max: I64) -> Result[I64,io.IoError]`
+- `pub struct GzipWriter[W] { /* private fields */ }` — Gzip streaming writer implementing `std.io.Writer` and `std.io.Flush`.
+- `pub fun GzipWriter.New(inner: W, level: I64) -> GzipWriter[W]` — Creates a gzip streaming writer targeting `inner` with compression `level`.
+- `pub fun GzipWriter.Finish(var self) -> Result[W,io.IoError]` — Compresses buffered bytes, writes the gzip frame to `inner`, and returns `inner`.
+- `pub fun GzipWriter.Write(var self, data: Slice[U8]) -> Result[I64,io.IoError]`
+- `pub fun GzipWriter.Flush(var self) -> Result[Unit,io.IoError]`
+- `pub const DEFAULT_MAX_OUTPUT_BYTES: I64` — Default decompression output cap (256 MiB) enforced by all decoders (`DeflateDecompress`,
+- `pub struct GzipMetadata { pub mtime: U32 pub filename: String pub comment: String pub os: U8 }` — Optional RFC 1952 header metadata for gzip streams.
+- `pub fun StringToBytes(s: String) -> List[U8]` — Converts the raw bytes of `s` into a `List[U8]`.
+- `pub fun BytesToString(bytes: List[U8]) -> String` — Builds a `String` from raw `bytes`.
+- `pub fun EqualBytes(a: List[U8], b: List[U8]) -> Bool` — Returns `true` if `a` and `b` have identical length and byte contents.
+- `pub fun Crc32(data: List[U8]) -> U32` — Computes the table-driven IEEE 802.3 CRC-32 checksum over raw `data` bytes.
+- `pub fun Crc32Bytes(data: List[U8]) -> U32` — Computes the table-driven IEEE 802.3 CRC-32 checksum over raw `data` bytes.
+- `pub fun Crc32Range(data: List[U8], start: I64, endExclusive: I64) -> U32` — Computes the table-driven IEEE 802.3 CRC-32 checksum over the range `data[start..endExclusive]`.
+- `pub fun Adler32(data: List[U8]) -> U32` — Computes the RFC 1950 Adler-32 checksum (modulo 65521) over raw `data` bytes.
+- `pub fun Adler32Bytes(data: List[U8]) -> U32` — Computes the RFC 1950 Adler-32 checksum (modulo 65521) over raw `data` bytes.
+

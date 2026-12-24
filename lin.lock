@@ -4,7 +4,7 @@ version = 1
 [[package]]
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
-requested = "version:^0.3.1"
+requested = "version:>=0.3.1"
 rev = "037be1e44bf76b3324f8c0e254c31ed9c33f0b55"
 pkg = "lin-community/bytes"
 version = "0.3.1"

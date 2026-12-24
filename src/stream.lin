@@ -1,0 +1,140 @@
+//! Streaming `std.io` wrappers for `gzip`.
+//!
+//! Enforces strict `maxOutput` decompression limits to block zip/gzip bombs.
+
+import std.io
+
+const DEFAULT_GZIP_STREAM_MAX_OUTPUT: I64 = 67_108_864
+const DEFAULT_GZIP_STREAM_MAX_INPUT: I64 = 67_108_864
+
+/// Bounded gzip streaming reader implementing `std.io.Reader`.
+pub struct GzipReader[R] {
+	inner: R
+	maxOutput: I64
+	maxInput: I64
+	decoded: List[U8]
+	pos: I64
+	loaded: Bool
+	trailerOk: Bool
+}
+
+def[R] GzipReader[R] where R: io.Reader {
+	/// Creates a gzip streaming reader enforcing `maxOutput` bytes.
+	pub fun New(inner: R, maxOutput: I64) -> GzipReader[R] ! GzipError {
+		let lim = if maxOutput <= 0 { DEFAULT_GZIP_STREAM_MAX_OUTPUT } else { maxOutput }
+		if lim > 536_870_912 {
+			return .Err(GzipError.New(.LimitExceeded, "gzip stream: maxOutput exceeds 512 MiB"))
+		}
+		.Ok(GzipReader[R]{
+			inner: inner
+			maxOutput: lim
+			maxInput: DEFAULT_GZIP_STREAM_MAX_INPUT
+			decoded: []
+			pos: 0
+			loaded: false
+			trailerOk: false
+		})
+	}
+
+	/// Returns true once the full stream has been verified (CRC32 + ISIZE ok).
+	pub fun TrailerOk(self) -> Bool {
+		self.trailerOk
+	}
+}
+
+def[R] GzipReader[R]: io.Reader where R: io.Reader {
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max <= 0 { return .Ok(0) }
+		if !self.loaded {
+			let raw: List[U8] = []
+			let chunk = List[U8].WithCapacity(16384)
+			for true {
+				chunk.Clear()
+				let n = match self.inner.Read(chunk, 16384) {
+					.Ok(v) => v
+					.Err(e) => {
+						if e.kind == .Interrupted { continue }
+						return .Err(e)
+					}
+				}
+				if n == 0 { break }
+				if raw.Len() + n > self.maxInput {
+					return .Err(io.IoError.New(.InvalidInput, "gzip stream input exceeds maxInput"))
+				}
+				raw.AppendSlice(chunk.AsSlice()[0..n])
+			}
+			self.decoded = match GzipDecompressChecked(raw, self.maxOutput) {
+				.Ok(b) => b
+				.Err(e) => return .Err(io.IoError.New(.InvalidInput, e.ToString()))
+			}
+			self.trailerOk = true
+			self.loaded = true
+		}
+		let rem = self.decoded.Len() - self.pos
+		if rem <= 0 { return .Ok(0) }
+		let take = if max < rem { max } else { rem }
+		buf.AppendSlice(self.decoded.AsSlice()[self.pos..self.pos + take])
+		self.pos += take
+		.Ok(take)
+	}
+}
+
+/// Gzip streaming writer implementing `std.io.Writer` and `std.io.Flush`.
+pub struct GzipWriter[W] {
+	inner: W
+	level: I64
+	pending: List[U8]
+	finished: Bool
+}
+
+def[W] GzipWriter[W] where W: io.Writer {
+	/// Creates a gzip streaming writer targeting `inner` with compression `level`.
+	pub fun New(inner: W, level: I64) -> GzipWriter[W] {
+		GzipWriter[W]{
+			inner: inner
+			level: level
+			pending: []
+			finished: false
+		}
+	}
+
+	/// Compresses buffered bytes, writes the gzip frame to `inner`, and returns `inner`.
+	pub fun Finish(var self) -> W ! io.IoError {
+		if !self.finished {
+			let gz = GzipCompressLevel(self.pending, self.level)
+			let sl = gz.AsSlice()
+			var off: I64 = 0
+			for off < sl.Len() {
+				let n = match self.inner.Write(sl[off..sl.Len()]) {
+					.Ok(v) => v
+					.Err(e) => {
+						if e.kind == .Interrupted { continue }
+						return .Err(e)
+					}
+				}
+				if n <= 0 { return .Err(io.IoError.New(.WriteZero, "gzip writer short write")) }
+				off += n
+			}
+			self.pending = []
+			self.finished = true
+		}
+		.Ok(self.inner)
+	}
+}
+
+def[W] GzipWriter[W]: io.Writer where W: io.Writer {
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		if self.finished {
+			return .Err(io.IoError.New(.InvalidInput, "gzip writer already finished"))
+		}
+		if data.Len() == 0 { return .Ok(0) }
+		self.pending.AppendSlice(data)
+		.Ok(data.Len())
+	}
+}
+
+def[W] GzipWriter[W]: io.Flush where W: io.Writer {
+	pub fun Flush(var self) -> Unit ! io.IoError {
+		.Ok(.())
+	}
+}
