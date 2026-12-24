@@ -38,7 +38,7 @@ fun MustDeflateDecompress(t: ^testing.Test, raw: List[U8]) -> List[U8] {
 	match DeflateDecompress(raw) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail("DeflateDecompress failed: " + e)
+			t.Fail("DeflateDecompress failed: " + e.ToString())
 			let empty: List[U8] = []
 			empty
 		}
@@ -49,7 +49,7 @@ fun MustZlibDecompress(t: ^testing.Test, raw: List[U8]) -> List[U8] {
 	match ZlibDecompress(raw) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail("ZlibDecompress failed: " + e)
+			t.Fail("ZlibDecompress failed: " + e.ToString())
 			let empty: List[U8] = []
 			empty
 		}
@@ -60,14 +60,14 @@ fun MustGzipDecompress(t: ^testing.Test, raw: List[U8]) -> List[U8] {
 	match GzipDecompress(raw) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail("GzipDecompress failed: " + e)
+			t.Fail("GzipDecompress failed: " + e.ToString())
 			let empty: List[U8] = []
 			empty
 		}
 	}
 }
 
-fun AssertIsErr[T](t: ^testing.Test, res: Result[T, String], label: String) {
+fun AssertIsErr[T](t: ^testing.Test, res: Result[T, GzipError], label: String) {
 	match res {
 		.Ok(_) => t.Fail("expected error for " + label + ", but got Ok")
 		.Err(_) => t.Assert(true)
@@ -93,12 +93,12 @@ fun DropTail(src: List[U8], count: I64) -> List[U8] {
 	out
 }
 
-fun AssertLimitErr[T](t: ^testing.Test, res: Result[T, String], label: String) {
+fun AssertLimitErr[T](t: ^testing.Test, res: Result[T, GzipError], label: String) {
 	match res {
 		.Ok(_) => t.Fail("expected output-limit error for " + label + ", but got Ok")
 		.Err(e) => {
-			if e != "gzip: decompressed output exceeds configured limit" {
-				t.Fail("expected output-limit error for " + label + ", got: " + e)
+			if e.kind != .LimitExceeded || e.message != "gzip: decompressed output exceeds configured limit" {
+				t.Fail("expected output-limit error for " + label + ", got: " + e.ToString())
 			}
 		}
 	}
@@ -176,7 +176,7 @@ fun TestCZlibDynamicHuffmanInterop(t: ^testing.Test) {
 			t.Equal(res.1.mtime, 1700000000 as U32)
 			t.Equal(res.1.os, 255 as U8)
 		}
-		.Err(e) => t.Fail("GzipDecompressWithMeta failed: " + e)
+		.Err(e) => t.Fail("GzipDecompressWithMeta failed: " + e.ToString())
 	}
 }
 
@@ -259,7 +259,7 @@ fun TestRfc1952FullHeaderFlagsAndMultiMemberConcat(t: ^testing.Test) {
 			t.Equal(res.1.mtime, 0x6553F100 as U32)
 			t.Equal(res.1.os, 3 as U8)
 		}
-		.Err(e) => t.Fail("GzipDecompressWithMeta failed on all-flags stream: " + e)
+		.Err(e) => t.Fail("GzipDecompressWithMeta failed on all-flags stream: " + e.ToString())
 	}
 
 	// Round-trip GzipCompressWithMeta & GzipReadHeader
@@ -277,7 +277,7 @@ fun TestRfc1952FullHeaderFlagsAndMultiMemberConcat(t: ^testing.Test) {
 			t.Equal(hdr.comment, "Pure-Lin RFC 1952 metadata")
 			t.Equal(hdr.os, 3 as U8)
 		}
-		.Err(e) => t.Fail("GzipReadHeader failed: " + e)
+		.Err(e) => t.Fail("GzipReadHeader failed: " + e.ToString())
 	}
 	t.Assert(EqualBytes(MustGzipDecompress(t, gzCustom), expectedBin))
 
@@ -325,7 +325,7 @@ fun TestCompressionLevelsEmptyBinaryAndRatios(t: ^testing.Test) {
 	let gzEmptyStr = GzipCompressString("")
 	match GzipDecompressString(gzEmptyStr) {
 		.Ok(s) => t.Equal(s, "")
-		.Err(e) => t.Fail("GzipDecompressString empty failed: " + e)
+		.Err(e) => t.Fail("GzipDecompressString empty failed: " + e.ToString())
 	}
 
 	// 2. Binary 0x00..0xFF payload round-trip across levels 0, 1, 3, 6, 9
@@ -362,7 +362,7 @@ fun TestCompressionLevelsEmptyBinaryAndRatios(t: ^testing.Test) {
 	let compGzStr = GzipCompressString(bigLog)
 	match GzipDecompressString(compGzStr) {
 		.Ok(s) => t.Equal(s, bigLog)
-		.Err(e) => t.Fail("GzipDecompressString failed: " + e)
+		.Err(e) => t.Fail("GzipDecompressString failed: " + e.ToString())
 	}
 
 	// 4. Incompressible pseudo-random stream selects Stored block without runaway expansion
@@ -732,7 +732,7 @@ fun TestMultiMemberTruncationCrcMismatchAndOptionalHeaders(t: ^testing.Test) {
 			t.Equal(res.1.filename, "alpha.txt")
 			t.Equal(res.1.mtime, 1 as U32)
 		}
-		.Err(e) => t.Fail("multi-member FEXTRA+FNAME decompress failed: " + e)
+		.Err(e) => t.Fail("multi-member FEXTRA+FNAME decompress failed: " + e.ToString())
 	}
 
 	// 2. CRC mismatch in second member of multi-member stream must be rejected
@@ -764,15 +764,15 @@ fun TestBoundedDecompressExactLimitsAndRoundtrips(t: ^testing.Test) {
 	let emptyGz = GzipCompress(empty)
 	match DeflateDecompressWithLimit(emptyDef, 0) {
 		.Ok(b) => t.Equal(b.Len(), 0)
-		.Err(e) => t.Fail("DeflateDecompressWithLimit empty failed: " + e)
+		.Err(e) => t.Fail("DeflateDecompressWithLimit empty failed: " + e.ToString())
 	}
 	match ZlibDecompressWithLimit(emptyZ, 0) {
 		.Ok(b) => t.Equal(b.Len(), 0)
-		.Err(e) => t.Fail("ZlibDecompressWithLimit empty failed: " + e)
+		.Err(e) => t.Fail("ZlibDecompressWithLimit empty failed: " + e.ToString())
 	}
 	match GzipDecompressWithLimit(emptyGz, 0) {
 		.Ok(b) => t.Equal(b.Len(), 0)
-		.Err(e) => t.Fail("GzipDecompressWithLimit empty failed: " + e)
+		.Err(e) => t.Fail("GzipDecompressWithLimit empty failed: " + e.ToString())
 	}
 
 	// Binary payload round-trips at stored/fixed/dynamic-capable levels: exact limit succeeds, limit-1 fails.
@@ -790,21 +790,21 @@ fun TestBoundedDecompressExactLimitsAndRoundtrips(t: ^testing.Test) {
 		let d = DeflateCompressLevel(payload, lvl)
 		match DeflateDecompressWithLimit(d, n) {
 			.Ok(b) => t.Assert(EqualBytes(b, payload))
-			.Err(e) => t.Fail("DeflateDecompressWithLimit exact failed at level " + lvl.ToString() + ": " + e)
+			.Err(e) => t.Fail("DeflateDecompressWithLimit exact failed at level " + lvl.ToString() + ": " + e.ToString())
 		}
 		AssertLimitErr(t, DeflateDecompressWithLimit(d, n - 1), "deflate level " + lvl.ToString())
 
 		let z = ZlibCompressLevel(payload, lvl)
 		match ZlibDecompressWithLimit(z, n) {
 			.Ok(b) => t.Assert(EqualBytes(b, payload))
-			.Err(e) => t.Fail("ZlibDecompressWithLimit exact failed at level " + lvl.ToString() + ": " + e)
+			.Err(e) => t.Fail("ZlibDecompressWithLimit exact failed at level " + lvl.ToString() + ": " + e.ToString())
 		}
 		AssertLimitErr(t, ZlibDecompressWithLimit(z, n - 1), "zlib level " + lvl.ToString())
 
 		let g = GzipCompressLevel(payload, lvl)
 		match GzipDecompressWithLimit(g, n) {
 			.Ok(b) => t.Assert(EqualBytes(b, payload))
-			.Err(e) => t.Fail("GzipDecompressWithLimit exact failed at level " + lvl.ToString() + ": " + e)
+			.Err(e) => t.Fail("GzipDecompressWithLimit exact failed at level " + lvl.ToString() + ": " + e.ToString())
 		}
 		AssertLimitErr(t, GzipDecompressWithLimit(g, n - 1), "gzip level " + lvl.ToString())
 	}
@@ -835,7 +835,7 @@ fun TestBoundedDecompressExactLimitsAndRoundtrips(t: ^testing.Test) {
 	}
 	match GzipDecompressWithLimit(multi, expected.Len()) {
 		.Ok(b) => t.Assert(EqualBytes(b, expected))
-		.Err(e) => t.Fail("multi-member GzipDecompressWithLimit exact failed: " + e)
+		.Err(e) => t.Fail("multi-member GzipDecompressWithLimit exact failed: " + e.ToString())
 	}
 	AssertLimitErr(t, GzipDecompressWithLimit(multi, expected.Len() - 1), "multi-member gzip")
 }
@@ -868,15 +868,15 @@ fun TestBoundedDecompressRejectsBombsEarly(t: ^testing.Test) {
 	// Exact cap at full expansion still succeeds for all three formats.
 	match DeflateDecompressWithLimit(d, zeros.Len()) {
 		.Ok(b) => t.Equal(b.Len(), zeros.Len())
-		.Err(e) => t.Fail("deflate exact bomb bound failed: " + e)
+		.Err(e) => t.Fail("deflate exact bomb bound failed: " + e.ToString())
 	}
 	match ZlibDecompressWithLimit(z, zeros.Len()) {
 		.Ok(b) => t.Equal(b.Len(), zeros.Len())
-		.Err(e) => t.Fail("zlib exact bomb bound failed: " + e)
+		.Err(e) => t.Fail("zlib exact bomb bound failed: " + e.ToString())
 	}
 	match GzipDecompressWithLimit(g, zeros.Len()) {
 		.Ok(b) => t.Equal(b.Len(), zeros.Len())
-		.Err(e) => t.Fail("gzip exact bomb bound failed: " + e)
+		.Err(e) => t.Fail("gzip exact bomb bound failed: " + e.ToString())
 	}
 }
 
@@ -987,7 +987,7 @@ fun TestSharedBytesWrappersAndLittleEndianFields(t: ^testing.Test) {
 	t.Equal(gz[7] as I64, 0x12)
 	match GzipReadHeader(gz) {
 		.Ok(hdr) => t.Equal(hdr.mtime, 0x12345678 as U32)
-		.Err(e) => t.Fail("GzipReadHeader failed for endian header test: " + e)
+		.Err(e) => t.Fail("GzipReadHeader failed for endian header test: " + e.ToString())
 	}
 
 	let n = gz.Len()
@@ -1062,7 +1062,7 @@ fun TestDefaultBudgetConstantAndMetaLimitApis(t: ^testing.Test) {
 	AssertIsErr(t, GzipDecompressWithMetaWithLimit(g, -1), "gzip meta negative limit")
 	match GzipDecompressWithMetaWithLimit(g, zeros.Len()) {
 		.Ok(res) => t.Equal(res.0.Len(), zeros.Len())
-		.Err(e) => t.Fail("GzipDecompressWithMetaWithLimit exact failed: " + e)
+		.Err(e) => t.Fail("GzipDecompressWithMetaWithLimit exact failed: " + e.ToString())
 	}
 }
 

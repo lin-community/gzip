@@ -5,9 +5,12 @@ import core.mem
 fun NewFilledI64List(n: I64, fillByte: U8) -> List[I64] {
 	let out: List[I64] = List[I64].WithCapacity(n)
 	if n > 0 {
+		// SAFETY: `out` was allocated with `WithCapacity(n)` and all `n * 8` bytes are filled by `mem.Set` below before returning.
 		unsafe out.SetLen(n)
 		fixed (out) {
+			// SAFETY: `out` is pinned by `fixed (out)` and `n > 0` guarantees a non-null backing buffer.
 			let p = unsafe out.AsPtr()
+			// SAFETY: `out` holds `n` `I64` elements (`n * 8` bytes) and `p` is pinned for the call duration.
 			unsafe mem.Set(p as *U8, fillByte, n * 8)
 		}
 	}

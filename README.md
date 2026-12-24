@@ -11,13 +11,15 @@ Pure-Lin RFC 1951 DEFLATE, RFC 1950 `zlib`, and RFC 1952 `gzip` compression and 
 - **RFC 1951 DEFLATE Compressor (`DeflateCompress`, `DeflateCompressLevel`)**: Level `0` stored-block emitter (`<= 65535` bytes/block) and levels `1..9` hash-chain LZ77 match finder (`3..258` length, `1..32768` distance, lazy matching) with optimal per-block Stored / Fixed Huffman / length-limited Dynamic Huffman selection interoperable with C `zlib` and `gunzip`.
 - **RFC 1950 `zlib` Wrapper (`ZlibCompress`, `ZlibDecompress`)**: `CMF`/`FLG` modulo-31 header check, `CM=8` & `CINFO<=7` validation, `FDICT` rejection, and big-endian Adler-32 verification.
 - **RFC 1952 `gzip` Wrapper (`GzipCompress`, `GzipCompressWithMeta`, `GzipDecompress`, `GzipDecompressWithMeta`, `GzipReadHeader`)**: Full support for `GzipMetadata` (`mtime`, `filename`, `comment`, `os`), `FTEXT`/`FHCRC`/`FEXTRA`/`FNAME`/`FCOMMENT` header flags, concatenated multi-member `.gz` streams (RFC 1952 §2.2), little-endian CRC-32 and `ISIZE` (`mod 2^32`) verification, plus `GzipCompressString` and `GzipDecompressString` helpers.
-- **Bounded Decompression (`DeflateDecompressWithLimit`, `ZlibDecompressWithLimit`, `GzipDecompressWithLimit`, `GzipDecompressWithMetaWithLimit`)**: Caller-specified `maxOutput` byte caps enforced incrementally during inflation (stored blocks, literals, and LZ77 matches) so decompression bombs fail early with `"gzip: decompressed output exceeds configured limit"`. Exact-limit outputs succeed; negative limits are rejected. Starting in `0.2.2`, `DeflateDecompress`, `ZlibDecompress`, `GzipDecompress`, `GzipDecompressWithMeta`, and `GzipDecompressString` enforce `DEFAULT_MAX_OUTPUT_BYTES` (256 MiB) by default; use `*WithLimit` when an explicit higher or lower cap is needed.
+- **Structured Error Model (`GzipError` / `GzipErrorKind`)**: Starting in `0.3.0`, all fallible public APIs (`DeflateDecompress*`, `ZlibDecompress*`, `GzipDecompress*`, `GzipReadHeader`, `GzipReader.New`) return `! GzipError` with `GzipErrorKind` (`.Truncated`, `.InvalidHeader`, `.InvalidChecksum`, `.InvalidStream`, `.LimitExceeded`, `.Io`), implementing `Eq` and `ToString`.
+- **SIMD Match-Length Scanning & Audited `unsafe`**: LZ77 match scanning uses portable `core.simd.U8x16` vector compares with `core.bits.TrailingZeros32` (falling back cleanly on scalar tails), and every non-test `unsafe` site is documented with a `// SAFETY:` invariant comment (zero escaping raw pointers).
+- **Bounded Decompression (`DeflateDecompressWithLimit`, `ZlibDecompressWithLimit`, `GzipDecompressWithLimit`, `GzipDecompressWithMetaWithLimit`)**: Caller-specified `maxOutput` byte caps enforced incrementally during inflation (stored blocks, literals, and LZ77 matches) so decompression bombs fail early with `.LimitExceeded` (`"gzip: decompressed output exceeds configured limit"`). Exact-limit outputs succeed; negative limits are rejected. `DeflateDecompress`, `ZlibDecompress`, `GzipDecompress`, `GzipDecompressWithMeta`, and `GzipDecompressString` enforce `DEFAULT_MAX_OUTPUT_BYTES` (256 MiB) by default; use `*WithLimit` when an explicit higher or lower cap is needed.
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/gzip" = "0.2.4"
+"lin-community/gzip" = "0.3.0"
 ```
 
 ```bash

@@ -1,6 +1,7 @@
 import bytes as byteutil
 import core.bits
 import core.mem
+import core.simd
 
 struct BitWriter {
 	out: List[U8]
@@ -17,21 +18,25 @@ struct BitWriter {
 def BitWriter {
 	fun New() -> BitWriter {
 		let empty: List[U8] = List[U8].WithCapacity(64)
+		// SAFETY: `buf` is a plain `U8` scratch array; only initialized prefix `0..self.bufLen` is ever read.
+		let buf = unsafe mem.Uninit[Array[U8, 512]]()
 		BitWriter{
 			out: empty
 			bitBuf: 0 as U64
 			bitCount: 0
-			buf: unsafe mem.Uninit[Array[U8, 512]]()
+			buf: buf
 			bufLen: 0
 		}
 	}
 
 	fun Into(out: List[U8]) -> BitWriter {
+		// SAFETY: `buf` is a plain `U8` scratch array; only initialized prefix `0..self.bufLen` is ever read.
+		let buf = unsafe mem.Uninit[Array[U8, 512]]()
 		BitWriter{
 			out: out
 			bitBuf: 0 as U64
 			bitCount: 0
-			buf: unsafe mem.Uninit[Array[U8, 512]]()
+			buf: buf
 			bufLen: 0
 		}
 	}
@@ -334,6 +339,27 @@ fun Hash3(data: *U8, pos: I64, hashMask: I64) -> I64 {
 
 @NoGC
 @Unsafe
+@Inline
+fun MatchLengthSimd(data: *U8, cand: I64, pos: I64, maxLen: I64) -> I64 {
+	var matchLen: I64 = 2
+	for matchLen + 16 <= maxLen {
+		// SAFETY: `cand >= 0`, `cand < pos`, and `matchLen + 16 <= maxLen <= blockEnd - pos`,
+		// so `[cand + matchLen, cand + matchLen + 16)` lies within the pinned `data` buffer.
+		let va = unsafe simd.U8x16.Load(data + cand + matchLen)
+		// SAFETY: `matchLen + 16 <= maxLen <= blockEnd - pos` guarantees `[pos + matchLen, pos + matchLen + 16)` is in bounds.
+		let vb = unsafe simd.U8x16.Load(data + pos + matchLen)
+		let eq = va.EqMask(vb)
+		if eq != 0xFFFFu32 { return matchLen + bits.TrailingZeros32(~eq) }
+		matchLen += 16
+	}
+	for matchLen < maxLen && data[cand + matchLen] == data[pos + matchLen] {
+		matchLen += 1
+	}
+	matchLen
+}
+
+@NoGC
+@Unsafe
 fun FindBestMatch(data: *U8, pos: I64, blockEnd: I64, headPos: I64, prev: *I64, prevMask: I64, maxChain: I64, niceLen: I64) -> struct(I64, I64) {
 	if headPos < 0 { return .(0, 0) }
 	var maxLen = blockEnd - pos
@@ -352,10 +378,7 @@ fun FindBestMatch(data: *U8, pos: I64, blockEnd: I64, headPos: I64, prev: *I64, 
 
 	for cand >= minCandidate && chain > 0 {
 		if data[cand + bestLen] == data[pos + bestLen] && data[cand] == b0 && data[cand + 1] == b1 {
-			var matchLen: I64 = 2
-			for matchLen < maxLen && data[cand + matchLen] == data[pos + matchLen] {
-				matchLen += 1
-			}
+			let matchLen = MatchLengthSimd(data, cand, pos, maxLen)
 			if matchLen > bestLen {
 				bestLen = matchLen
 				bestDist = pos - cand

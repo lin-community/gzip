@@ -13,14 +13,16 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src`
+## Module `.Users.xcmrfc.GolandProjects.lin-community.gzip.src`
 Structured error types and `*Checked` wrappers for `gzip`.
-- `pub fun DeflateDecompress(data: List[U8]) -> Result[List[U8],String]` — Decompresses a raw RFC 1951 DEFLATE bitstream into uncompressed bytes.
-- `pub fun DeflateDecompressWithLimit(data: List[U8], maxOutput: I64) -> Result[List[U8],String]` — Decompresses a raw RFC 1951 DEFLATE bitstream, failing if decompressed output exceeds `maxOutput` bytes.
+- `pub fun DeflateDecompress(data: List[U8]) -> Result[List[U8],GzipError]` — Decompresses a raw RFC 1951 DEFLATE bitstream into uncompressed bytes.
+- `pub fun DeflateDecompressWithLimit(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses a raw RFC 1951 DEFLATE bitstream, failing if decompressed output exceeds `maxOutput` bytes.
 - `pub enum GzipErrorKind { Truncated InvalidHeader InvalidChecksum InvalidStream LimitExceeded Io }`
+- `pub fun GzipErrorKind.Eq(self, other: GzipErrorKind) -> Bool`
 - `pub fun GzipErrorKind.ToString(self) -> String`
 - `pub struct GzipError { pub kind: GzipErrorKind pub message: String }`
 - `pub fun GzipError.New(kind: GzipErrorKind, message: String) -> GzipError`
+- `pub fun GzipError.Eq(self, other: GzipError) -> Bool`
 - `pub fun GzipError.ToString(self) -> String`
 - `pub fun GzipDecompressChecked(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses a gzip stream with explicit `maxOutput`, returning a structured `GzipError`.
 - `pub fun DeflateDecompressChecked(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses a DEFLATE stream with explicit `maxOutput`, returning a structured `GzipError`.
@@ -29,19 +31,19 @@ Structured error types and `*Checked` wrappers for `gzip`.
 - `pub fun DeflateCompress(data: List[U8]) -> List[U8]` — Compresses raw `data` into an RFC 1951 DEFLATE bitstream using default compression level `6`.
 - `pub fun ZlibCompressLevel(data: List[U8], level: I64) -> List[U8]` — Compresses raw `data` into an RFC 1950 `zlib` stream at the specified `level`.
 - `pub fun ZlibCompress(data: List[U8]) -> List[U8]` — Compresses raw `data` into an RFC 1950 `zlib` stream using default compression level `6`.
-- `pub fun ZlibDecompress(data: List[U8]) -> Result[List[U8],String]` — Decompresses an RFC 1950 `zlib` stream, verifying `CMF`/`FLG` mod-31 header check, `CM=8`, `FDICT=0`, and big-endian Adler-32 trailer.
-- `pub fun ZlibDecompressWithLimit(data: List[U8], maxOutput: I64) -> Result[List[U8],String]` — Decompresses an RFC 1950 `zlib` stream, failing if decompressed output exceeds `maxOutput` bytes.
+- `pub fun ZlibDecompress(data: List[U8]) -> Result[List[U8],GzipError]` — Decompresses an RFC 1950 `zlib` stream, verifying `CMF`/`FLG` mod-31 header check, `CM=8`, `FDICT=0`, and big-endian Adler-32 trailer.
+- `pub fun ZlibDecompressWithLimit(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses an RFC 1950 `zlib` stream, failing if decompressed output exceeds `maxOutput` bytes.
 - `pub fun GzipCompressWithMetaLevel(data: List[U8], meta: GzipMetadata, level: I64) -> List[U8]` — Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` and compression `level`.
 - `pub fun GzipCompressWithMeta(data: List[U8], meta: GzipMetadata) -> List[U8]` — Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` at default compression level `6`.
 - `pub fun GzipCompress(data: List[U8]) -> List[U8]` — Compresses raw `data` into an RFC 1952 `.gz` stream at default compression level `6`.
 - `pub fun GzipCompressLevel(data: List[U8], level: I64) -> List[U8]` — Compresses raw `data` into an RFC 1952 `.gz` stream at the specified `level`.
-- `pub fun GzipReadHeader(data: List[U8]) -> Result[GzipMetadata,String]` — Parses and validates the RFC 1952 header metadata of the first member in a `.gz` stream.
-- `pub fun GzipDecompressWithMeta(data: List[U8]) -> Result[AnonPos(List[U8],GzipMetadata),String]` — Decompresses an RFC 1952 `.gz` stream (including concatenated multi-member streams, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`, and little-endian CRC-32 + `ISIZE` mod 2^32 verification) and returns `(bytes, firstMemberMetadata)`.
-- `pub fun GzipDecompressWithMetaWithLimit(data: List[U8], maxOutput: I64) -> Result[AnonPos(List[U8],GzipMetadata),String]` — Decompresses an RFC 1952 `.gz` stream like `GzipDecompressWithMeta`, failing if total decompressed
-- `pub fun GzipDecompress(data: List[U8]) -> Result[List[U8],String]` — Decompresses an RFC 1952 `.gz` stream (supporting all header flags and concatenated multi-member streams).
-- `pub fun GzipDecompressWithLimit(data: List[U8], maxOutput: I64) -> Result[List[U8],String]` — Decompresses an RFC 1952 `.gz` stream, failing if total decompressed output across all members exceeds `maxOutput` bytes.
+- `pub fun GzipReadHeader(data: List[U8]) -> Result[GzipMetadata,GzipError]` — Parses and validates the RFC 1952 header metadata of the first member in a `.gz` stream.
+- `pub fun GzipDecompressWithMeta(data: List[U8]) -> Result[AnonPos(List[U8],GzipMetadata),GzipError]` — Decompresses an RFC 1952 `.gz` stream (including concatenated multi-member streams, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`, and little-endian CRC-32 + `ISIZE` mod 2^32 verification) and returns `(bytes, firstMemberMetadata)`.
+- `pub fun GzipDecompressWithMetaWithLimit(data: List[U8], maxOutput: I64) -> Result[AnonPos(List[U8],GzipMetadata),GzipError]` — Decompresses an RFC 1952 `.gz` stream like `GzipDecompressWithMeta`, failing if total decompressed
+- `pub fun GzipDecompress(data: List[U8]) -> Result[List[U8],GzipError]` — Decompresses an RFC 1952 `.gz` stream (supporting all header flags and concatenated multi-member streams).
+- `pub fun GzipDecompressWithLimit(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses an RFC 1952 `.gz` stream, failing if total decompressed output across all members exceeds `maxOutput` bytes.
 - `pub fun GzipCompressString(s: String) -> List[U8]` — Compresses UTF-8 / raw string `s` into an RFC 1952 `.gz` byte stream.
-- `pub fun GzipDecompressString(data: List[U8]) -> Result[String,String]` — Decompresses an RFC 1952 `.gz` byte stream directly into a `String`.
+- `pub fun GzipDecompressString(data: List[U8]) -> Result[String,GzipError]` — Decompresses an RFC 1952 `.gz` byte stream directly into a `String`.
 - `pub struct GzipReader[R] { /* private fields */ }` — Bounded gzip streaming reader implementing `std.io.Reader`.
 - `pub fun GzipReader.New(inner: R, maxOutput: I64) -> Result[GzipReader[R],GzipError]` — Creates a gzip streaming reader enforcing `maxOutput` bytes.
 - `pub fun GzipReader.TrailerOk(self) -> Bool` — Returns true once the full stream has been verified (CRC32 + ISIZE ok).
