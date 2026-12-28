@@ -604,6 +604,25 @@ const FIXED_DIST_DEC_TABLE: Slice[I64] = [
 	165, 677, 421, 933, 101, 613, 357, 869, 229, 741, 485, 997,
 ]
 
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+	@NoGC
+	@Inline
+	@Unsafe
+	fun ReadCrcU32LEPtr(p: *U8, off: I64) -> U32 {
+		mem.ReadUnaligned[U32]((p + off) as *U32)
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+	@NoGC
+	@Inline
+	@Unsafe
+	fun ReadCrcU32LEPtr(p: *U8, off: I64) -> U32 {
+		(p[off] as U32) | ((p[off + 1] as U32) << 8u32) | ((p[off + 2] as U32) << 16u32) |
+			((p[off + 3] as U32) << 24u32)
+	}
+}
+
 @NoGC
 @Unsafe
 fun Crc32RangeSlice(data: Slice[U8], start: I64, endExclusive: I64) -> U32 {
@@ -622,11 +641,9 @@ fun Crc32RangeSlice(data: Slice[U8], start: I64, endExclusive: I64) -> U32 {
 		let t6 = CRC32_T6.AsPtr()
 		let t7 = CRC32_T7.AsPtr()
 		var i = start
-		for i + 8 <= endExclusive {
-			let w0: U32 = (dp[i] as U32) | ((dp[i + 1] as U32) << 8u32) | ((dp[i + 2] as U32) << 16u32) |
-				((dp[i + 3] as U32) << 24u32)
-			let w1: U32 = (dp[i + 4] as U32) | ((dp[i + 5] as U32) << 8u32) | ((dp[i + 6] as U32) << 16u32) |
-				((dp[i + 7] as U32) << 24u32)
+		for endExclusive - i >= 8 {
+			let w0 = ReadCrcU32LEPtr(dp, i)
+			let w1 = ReadCrcU32LEPtr(dp, i + 4)
 			let c = crc ^ w0
 			let part1 = t7[(c & 0xFFu32) as I64] ^ t6[((c >> 8u32) & 0xFFu32) as I64] ^ t5[((c >> 16u32) & 0xFFu32) as I64] ^ t4[(c >> 24u32) as I64]
 			let d = w1
