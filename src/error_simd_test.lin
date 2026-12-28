@@ -69,7 +69,7 @@ fun TestStructuredGzipErrorEqAndKinds(t: ^testing.Test) {
 		badCrc.Push(b)
 	}
 	let crcIdx = badCrc.Len() - 8
-	badCrc.Set(crcIdx, (badCrc[crcIdx] as I64 ^ 0xFF) as U8)
+	badCrc.Set(crcIdx, ((badCrc[crcIdx] as I64) ^ 0xFF) as U8)
 	AssertErrKind(t, GzipDecompress(badCrc), .InvalidChecksum, "bad gzip CRC32")
 
 	let badAdler: List[U8] = []
@@ -77,7 +77,7 @@ fun TestStructuredGzipErrorEqAndKinds(t: ^testing.Test) {
 		badAdler.Push(b)
 	}
 	let adlerIdx = badAdler.Len() - 1
-	badAdler.Set(adlerIdx, (badAdler[adlerIdx] as I64 ^ 0xFF) as U8)
+	badAdler.Set(adlerIdx, ((badAdler[adlerIdx] as I64) ^ 0xFF) as U8)
 	AssertErrKind(t, ZlibDecompress(badAdler), .InvalidChecksum, "bad zlib Adler32")
 
 	// Trailing bytes after valid zlib stream -> InvalidStream
@@ -107,7 +107,7 @@ fun TestMatchLengthSimdBoundaries(t: ^testing.Test) {
 			if i < want {
 				buf.Push(buf[cand + i])
 			} else {
-				buf.Push((buf[cand + i] as I64 ^ 0x55) as U8)
+				buf.Push(((buf[cand + i] as I64) ^ 0x55) as U8)
 			}
 			i += 1
 		}

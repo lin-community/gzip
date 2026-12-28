@@ -36,49 +36,49 @@ fun BenchGzipAndCrc32(b: ^testing.Bench) {
 	let deflated = DeflateCompress(data)
 	let small = BenchLogPayload(2)
 
-	b.Run("crc32_64k", (sb) => {
+	b.Run("crc32_64k") { sb =>
 		sb.SetBytes(data.Len())
-		sb.Iter(() => { sb.Keep(Crc32(data)) })
-	})
+		sb.Iter { => sb.Keep(Crc32(data)) }
+	}
 
-	b.Run("adler32_64k", (sb) => {
+	b.Run("adler32_64k") { sb =>
 		sb.SetBytes(data.Len())
-		sb.Iter(() => { sb.Keep(Adler32(data)) })
-	})
+		sb.Iter { => sb.Keep(Adler32(data)) }
+	}
 
-	b.Run("gzip_compress_64k", (sb) => {
+	b.Run("gzip_compress_64k") { sb =>
 		sb.SetBytes(data.Len())
-		sb.Iter(() => {
+		sb.Iter { =>
 			let out = GzipCompress(data)
 			sb.Keep(out.Len())
-		})
-	})
+		}
+	}
 
-	b.Run("deflate_compress_4k", (sb) => {
+	b.Run("deflate_compress_4k") { sb =>
 		sb.SetBytes(small.Len())
-		sb.Iter(() => {
+		sb.Iter { =>
 			let out = DeflateCompress(small)
 			sb.Keep(out.Len())
-		})
-	})
+		}
+	}
 
-	b.Run("gzip_decompress_64k", (sb) => {
+	b.Run("gzip_decompress_64k") { sb =>
 		sb.SetBytes(data.Len())
-		sb.Iter(() => {
+		sb.Iter { =>
 			match GzipDecompress(compressed) {
 				.Ok(out) => sb.Keep(out.Len())
 				.Err(_) => {}
 			}
-		})
-	})
+		}
+	}
 
-	b.Run("deflate_decompress_64k", (sb) => {
+	b.Run("deflate_decompress_64k") { sb =>
 		sb.SetBytes(data.Len())
-		sb.Iter(() => {
+		sb.Iter { =>
 			match DeflateDecompress(deflated) {
 				.Ok(out) => sb.Keep(out.Len())
 				.Err(_) => {}
 			}
-		})
-	})
+		}
+	}
 }

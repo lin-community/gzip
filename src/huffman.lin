@@ -1,6 +1,4 @@
-import bytes as byteutil
 import core.bits
-import core.mem
 
 // fixedKind: 0 = dynamic `dynTable`, 1 = FIXED_LIT_DEC_TABLE (.rodata), 2 = FIXED_DIST_DEC_TABLE (.rodata).
 // Zero escaping raw pointers — safe under any future moving GC.
@@ -65,13 +63,13 @@ fun BuildHuffmanDecoder(lengths: Slice[I64], allowEmpty: Bool) -> HuffmanDecoder
 	var code: I64 = 0
 	bits = 1
 	for bits <= 15 {
-		code = code + blCount[bits - 1] << 1
+		code = (code + blCount[bits - 1]) << 1
 		nextCode.Set(bits, code)
 		bits += 1
 	}
 
 	let tableSize = 1 << maxBits
-	var table: List[I64] = List[I64].WithCapacity(tableSize)
+	let table: List[I64] = List[I64].WithCapacity(tableSize)
 	// SAFETY: `table` was allocated with `WithCapacity(tableSize)` and all `tableSize` entries are written to `-1` below before returning.
 	unsafe table.SetLen(tableSize)
 	fixed (table) {
@@ -92,7 +90,7 @@ fun BuildHuffmanDecoder(lengths: Slice[I64], allowEmpty: Bool) -> HuffmanDecoder
 				let c = nextCode[len]
 				nextCode.Set(len, c + 1)
 				let rev = BitReverse(c, len)
-				let entry = sym << 5 | len
+				let entry = (sym << 5) | len
 				let step = 1 << len
 				var idx = rev
 				for idx < tableSize {
@@ -126,12 +124,12 @@ fun BuildCanonicalReversedCodesSlice(lengths: Slice[I64]) -> List[I64] {
 	var code: I64 = 0
 	var bits: I64 = 1
 	for bits <= 15 {
-		code = code + blCount[bits - 1] << 1
+		code = (code + blCount[bits - 1]) << 1
 		nextCode.Set(bits, code)
 		bits += 1
 	}
 
-	var revCodes: List[I64] = List[I64].WithCapacity(n)
+	let revCodes: List[I64] = List[I64].WithCapacity(n)
 	// SAFETY: `revCodes` was allocated with `WithCapacity(n)` and every element `0..n` is initialized in the loop below before returning.
 	unsafe revCodes.SetLen(n)
 	fixed (revCodes) {

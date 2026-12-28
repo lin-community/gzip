@@ -1,5 +1,3 @@
-import bytes as byteutil
-import core.bits
 import core.mem
 
 struct BitReader {
@@ -29,13 +27,14 @@ def BitReader {
 		let n = self.data.Len()
 		if self.bitCount <= 24 && self.bytePos + 4 <= n {
 			let p = self.bytePos
-			let w: U64 = self.data[p] as U64 | self.data[p + 1] as U64 << 8u64 | self.data[p + 2] as U64 << 16u64 | self.data[p + 3] as U64 << 24u64
-			self.bitBuf = self.bitBuf | w << self.bitCount as U64
+			let w: U64 = (self.data[p] as U64) | ((self.data[p + 1] as U64) << 8u64) |
+				((self.data[p + 2] as U64) << 16u64) | ((self.data[p + 3] as U64) << 24u64)
+			self.bitBuf = self.bitBuf | (w << (self.bitCount as U64))
 			self.bytePos += 4
 			self.bitCount += 32
 		}
 		for self.bitCount <= 48 && self.bytePos < n {
-			self.bitBuf = self.bitBuf | self.data[self.bytePos] as U64 << self.bitCount as U64
+			self.bitBuf = self.bitBuf | ((self.data[self.bytePos] as U64) << (self.bitCount as U64))
 			self.bytePos += 1
 			self.bitCount += 8
 		}
@@ -44,14 +43,16 @@ def BitReader {
 	@NoGC
 	@Inline
 	fun ReadBits(var self, n: I64) -> I64 ! GzipError {
-		if n == 0 { return .Ok(0) }
+		if n == 0 {
+			return .Ok(0)
+		}
 		self.FillBits()
 		if self.bitCount < n {
 			return .Err(GzipError.New(.Truncated, "gzip: unexpected end of deflate bitstream"))
 		}
-		let mask: U64 = (1 as U64 << n as U64) - 1 as U64
+		let mask: U64 = ((1 as U64) << (n as U64)) - 1 as U64
 		let val = (self.bitBuf & mask) as I64
-		self.bitBuf = self.bitBuf >> n as U64
+		self.bitBuf = self.bitBuf >> (n as U64)
 		self.bitCount -= n
 		.Ok(val)
 	}
@@ -66,7 +67,7 @@ def BitReader {
 		if self.bitCount == 0 {
 			return .Err(GzipError.New(.Truncated, "gzip: unexpected end of deflate bitstream"))
 		}
-		let mask: U64 = (1 as U64 << dec.maxBits as U64) - 1 as U64
+		let mask: U64 = ((1 as U64) << (dec.maxBits as U64)) - 1 as U64
 		let idx = (self.bitBuf & mask) as I64
 		let entry = if dec.fixedKind == 1u8 {
 			FIXED_LIT_DEC_TABLE[idx]
@@ -86,7 +87,7 @@ def BitReader {
 		if codeLen > self.bitCount {
 			return .Err(GzipError.New(.Truncated, "gzip: truncated Huffman code at end of stream"))
 		}
-		self.bitBuf = self.bitBuf >> codeLen as U64
+		self.bitBuf = self.bitBuf >> (codeLen as U64)
 		self.bitCount -= codeLen
 		.Ok(sym)
 	}
@@ -95,7 +96,7 @@ def BitReader {
 	fun AlignToByte(var self) {
 		let rem = self.bitCount % 8
 		if rem > 0 {
-			self.bitBuf = self.bitBuf >> rem as U64
+			self.bitBuf = self.bitBuf >> (rem as U64)
 			self.bitCount -= rem
 		}
 		let unreadBytes = self.bitCount / 8
@@ -112,10 +113,17 @@ def BitReader {
 		let lo = self.data[self.bytePos] as I64
 		let hi = self.data[self.bytePos + 1] as I64
 		self.bytePos += 2
-		.Ok(lo | hi << 8)
+		.Ok(lo | (hi << 8))
 	}
 
-	fun DecodeCompressedBlock(var self, litLenDec: HuffmanDecoder, distDec: HuffmanDecoder, out: List[U8], outStart: I64, maxOutput: I64) -> Unit ! GzipError {
+	fun DecodeCompressedBlock(
+		var self,
+		litLenDec: HuffmanDecoder,
+		distDec: HuffmanDecoder,
+		out: List[U8],
+		outStart: I64,
+		maxOutput: I64,
+	) -> Unit ! GzipError {
 		var outLen = out.Len()
 		var cap = out.Cap()
 		if outLen == 0 {
@@ -236,7 +244,7 @@ fun DeflateDecompressIntoWithLimit(data: List[U8], startOffset: I64, out: List[U
 			}
 			let len = try reader.ReadAlignedU16LE()
 			let nlen = try reader.ReadAlignedU16LE()
-			if len ^ 0xFFFF != nlen {
+			if (len ^ 0xFFFF) != nlen {
 				return .Err(GzipError.New(.InvalidStream, "gzip: stored block LEN/NLEN one's-complement mismatch"))
 			}
 			if maxOutput >= 0 && len > maxOutput - out.Len() {
@@ -336,7 +344,11 @@ fun DeflateDecompressIntoWithLimit(data: List[U8], startOffset: I64, out: List[U
 	.Ok(reader.bytePos)
 }
 
-fun DeflateDecompressAtWithLimit(data: List[U8], startOffset: I64, maxOutput: I64) -> struct(List[U8], I64) ! GzipError {
+fun DeflateDecompressAtWithLimit(
+	data: List[U8],
+	startOffset: I64,
+	maxOutput: I64,
+) -> struct(List[U8], I64) ! GzipError {
 	let out: List[U8] = List[U8].WithCapacity(InitialDecompressCapacity(data.Len(), maxOutput))
 	let nextPos = try DeflateDecompressIntoWithLimit(data, startOffset, out, maxOutput)
 	.Ok(.(out, nextPos))

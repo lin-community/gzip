@@ -21,7 +21,11 @@ pub struct GzipReader[R] {
 def[R] GzipReader[R] where R: io.Reader {
 	/// Creates a gzip streaming reader enforcing `maxOutput` bytes.
 	pub fun New(inner: R, maxOutput: I64) -> GzipReader[R] ! GzipError {
-		let lim = if maxOutput <= 0 { DEFAULT_GZIP_STREAM_MAX_OUTPUT } else { maxOutput }
+		let lim = if maxOutput <= 0 {
+			DEFAULT_GZIP_STREAM_MAX_OUTPUT
+		} else {
+			maxOutput
+		}
 		if lim > 536_870_912 {
 			return .Err(GzipError.New(.LimitExceeded, "gzip stream: maxOutput exceeds 512 MiB"))
 		}
@@ -44,7 +48,9 @@ def[R] GzipReader[R] where R: io.Reader {
 
 def[R] GzipReader[R]: io.Reader where R: io.Reader {
 	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
-		if max <= 0 { return .Ok(0) }
+		if max <= 0 {
+			return .Ok(0)
+		}
 		if !self.loaded {
 			let raw: List[U8] = []
 			let chunk = List[U8].WithCapacity(16384)
@@ -53,11 +59,15 @@ def[R] GzipReader[R]: io.Reader where R: io.Reader {
 				let n = match self.inner.Read(chunk, 16384) {
 					.Ok(v) => v
 					.Err(e) => {
-						if e.kind == .Interrupted { continue }
+						if e.kind == .Interrupted {
+							continue
+						}
 						return .Err(e)
 					}
 				}
-				if n == 0 { break }
+				if n == 0 {
+					break
+				}
 				if raw.Len() + n > self.maxInput {
 					return .Err(io.IoError.New(.InvalidInput, "gzip stream input exceeds maxInput"))
 				}
@@ -71,7 +81,9 @@ def[R] GzipReader[R]: io.Reader where R: io.Reader {
 			self.loaded = true
 		}
 		let rem = self.decoded.Len() - self.pos
-		if rem <= 0 { return .Ok(0) }
+		if rem <= 0 {
+			return .Ok(0)
+		}
 		let take = if max < rem { max } else { rem }
 		buf.AppendSlice(self.decoded.AsSlice()[self.pos..self.pos + take])
 		self.pos += take
@@ -108,11 +120,15 @@ def[W] GzipWriter[W] where W: io.Writer {
 				let n = match self.inner.Write(sl[off..sl.Len()]) {
 					.Ok(v) => v
 					.Err(e) => {
-						if e.kind == .Interrupted { continue }
+						if e.kind == .Interrupted {
+							continue
+						}
 						return .Err(e)
 					}
 				}
-				if n <= 0 { return .Err(io.IoError.New(.WriteZero, "gzip writer short write")) }
+				if n <= 0 {
+					return .Err(io.IoError.New(.WriteZero, "gzip writer short write"))
+				}
 				off += n
 			}
 			self.pending = []
@@ -127,7 +143,9 @@ def[W] GzipWriter[W]: io.Writer where W: io.Writer {
 		if self.finished {
 			return .Err(io.IoError.New(.InvalidInput, "gzip writer already finished"))
 		}
-		if data.Len() == 0 { return .Ok(0) }
+		if data.Len() == 0 {
+			return .Ok(0)
+		}
 		self.pending.AppendSlice(data)
 		.Ok(data.Len())
 	}

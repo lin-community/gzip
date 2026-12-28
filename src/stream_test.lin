@@ -11,9 +11,13 @@ struct GzMemReader {
 
 def GzMemReader: io.Reader {
 	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
-		if max <= 0 { return .Ok(0) }
+		if max <= 0 {
+			return .Ok(0)
+		}
 		let rem = self.data.Len() - self.pos
-		if rem <= 0 { return .Ok(0) }
+		if rem <= 0 {
+			return .Ok(0)
+		}
 		var take = max
 		if self.chunk < take {
 			take = self.chunk
@@ -61,10 +65,13 @@ fun TestGzipStreamRoundTripAndBombLimit(t: ^testing.Test) {
 		}
 	}
 	let out: List[U8] = []
-	t.Equal(match gr.Read(out, 0) {
-		.Ok(v) => v
-		.Err(_) => -1
-	}, 0)
+	t.Equal(
+		match gr.Read(out, 0) {
+			.Ok(v) => v
+			.Err(_) => -1
+		},
+		0,
+	)
 	let buf = List[U8].WithCapacity(16)
 	for true {
 		buf.Clear()
@@ -75,7 +82,9 @@ fun TestGzipStreamRoundTripAndBombLimit(t: ^testing.Test) {
 				return
 			}
 		}
-		if n == 0 { break }
+		if n == 0 {
+			break
+		}
 		out.AppendSlice(buf.AsSlice()[0..n])
 	}
 	t.Assert(gr.TrailerOk(), "CRC32/ISIZE trailer must verify")

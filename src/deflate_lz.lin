@@ -1,5 +1,3 @@
-import bytes as byteutil
-import core.bits
 import core.mem
 
 fun NewFilledI64List(n: I64, fillByte: U8) -> List[I64] {
@@ -96,13 +94,13 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 	var prevMask: I64 = 0
 	if dataLen >= MIN_MATCH {
 		var hashBits: I64 = 1
-		for hashBits < HASH_BITS && 1 << hashBits < dataLen {
+		for hashBits < HASH_BITS && (1 << hashBits) < dataLen {
 			hashBits += 1
 		}
 		hashSize = 1 << hashBits
 		hashMask = hashSize - 1
 		var winBits: I64 = 1
-		for winBits < WINDOW_BITS && 1 << winBits < dataLen {
+		for winBits < WINDOW_BITS && (1 << winBits) < dataLen {
 			winBits += 1
 		}
 		prevSize = 1 << winBits
@@ -160,7 +158,16 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 					let nextPos = pos + 1
 					let hNext = Hash3(dataPtr, nextPos, hashMask)
 					let prevHeadNext = headPtr[hNext]
-					let mNext = FindBestMatch(dataPtr, nextPos, blockEnd, prevHeadNext, prevPtr, prevMask, maxChain >> 1, niceLen)
+					let mNext = FindBestMatch(
+						dataPtr,
+						nextPos,
+						blockEnd,
+						prevHeadNext,
+						prevPtr,
+						prevMask,
+						maxChain >> 1,
+						niceLen,
+					)
 					if mNext.0 > matchLen + 1 {
 						let lit = dataPtr[pos] as I64
 						tokens.Push(LzToken{ isMatch: false; litOrLen: lit; dist: 0 })
@@ -173,7 +180,11 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 				if matchLen >= MIN_MATCH {
 					tokens.Push(LzToken{ isMatch: true; litOrLen: matchLen; dist: matchDist })
 					let lenSym = LEN_SYM_BY_LEN[matchLen]
-					let distSym = if matchDist <= 512 { DIST_SYM_LO[matchDist - 1] } else { DIST_SYM_HI[matchDist - 1 >> 7] }
+					let distSym = if matchDist <= 512 {
+						DIST_SYM_LO[matchDist - 1]
+					} else {
+						DIST_SYM_HI[(matchDist - 1) >> 7]
+					}
 					litLenFreq.Set(lenSym, litLenFreq[lenSym] + 1)
 					distFreq.Set(distSym, distFreq[distSym] + 1)
 
@@ -200,7 +211,11 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 
 			let blockLen = blockEnd - blockStart
 			let bitsAfterHeader = (writer.bitCount + 3) % 8
-			let padBits = if bitsAfterHeader == 0 { 0 } else { 8 - bitsAfterHeader }
+			let padBits = if bitsAfterHeader == 0 {
+				0
+			} else {
+				8 - bitsAfterHeader
+			}
 			let storedBits = 3 + padBits + 32 + blockLen * 8
 
 			var fixedBits: I64 = 3
