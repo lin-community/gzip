@@ -1,6 +1,8 @@
 # gzip
 
-Pure-Lin RFC 1951 DEFLATE, RFC 1950 `zlib`, and RFC 1952 `gzip` compression and decompression library for the [Lin](https://github.com/linlang-dev/lin) programming language.
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin RFC 1951 DEFLATE, RFC 1950 `zlib`, and RFC 1952 `gzip` compression and decompression library for the [Lin](https://github.com/linlang-dev/lin) programming language (`>= 0.22.0`).
 
 ## Features
 
@@ -19,7 +21,7 @@ Pure-Lin RFC 1951 DEFLATE, RFC 1950 `zlib`, and RFC 1952 `gzip` compression and 
 
 ```toml
 [dependencies]
-"lin-community/gzip" = "0.3.0"
+"lin-community/gzip" = "0.3.1"
 ```
 
 ```bash

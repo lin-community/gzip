@@ -1,5 +1,7 @@
 # gzip
 
+[English](README.md) | 简体中文
+
 纯 Lin 实现的 RFC 1951 DEFLATE、RFC 1950 zlib、RFC 1952 gzip 压缩/解压缩及 `std.io` 流式接口库。
 
 ## 特性
