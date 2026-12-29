@@ -42,11 +42,11 @@ fun InitialCompressCapacity(inputLen: I64) -> I64 {
 
 fun InitialDecompressCapacity(inputLen: I64, maxOutput: I64) -> I64 {
 	var cap = if inputLen < 64 {
-		inputLen + 16
-	} else if inputLen < 4096 {
-		inputLen
+		inputLen * 2 + 16
+	} else if inputLen <= 699050 {
+		inputLen * 3
 	} else {
-		4096
+		2097152
 	}
 	if maxOutput >= 0 && cap > maxOutput {
 		cap = maxOutput
@@ -604,16 +604,16 @@ const FIXED_DIST_DEC_TABLE: Slice[I64] = [
 	165, 677, 421, 933, 101, 613, 357, 869, 229, 741, 485, 997,
 ]
 
-@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .Wasm32) {
 	@NoGC
 	@Inline
 	@Unsafe
 	fun ReadCrcU32LEPtr(p: *U8, off: I64) -> U32 {
-		mem.ReadUnaligned[U32]((p + off) as *U32)
+		((p + off) as *U32)[0]
 	}
 }
 
-@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64 && BuildTarget.ARCH != .Wasm32) {
 	@NoGC
 	@Inline
 	@Unsafe

@@ -338,52 +338,169 @@ fun EncodeCodeLengthRleInto(combined: Slice[I64], tokens: List[RleToken]) {
 	}
 }
 
-@NoGC
-@Unsafe
-@Inline
-fun Hash3(data: *U8, pos: I64, hashMask: I64) -> I64 {
-	let b0 = data[pos] as I64
-	let b1 = data[pos + 1] as I64
-	let b2 = data[pos + 2] as I64
-	((((b0 << 10) ^ (b1 << 5) ^ b2) * 506832829) >> 17) & hashMask
-}
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .Wasm32) {
+	@NoGC
+	@Unsafe
+	@Inline
+	fun ReadU32LEPtr(p: *U8) -> U32 {
+		(p as *U32)[0]
+	}
 
-@NoGC
-@Unsafe
-@Inline
-fun MatchLengthSimd(data: *U8, cand: I64, pos: I64, maxLen: I64) -> I64 {
-	var matchLen: I64 = 2
-	for matchLen + 16 <= maxLen {
-		// SAFETY: `cand >= 0`, `cand < pos`, and `matchLen + 16 <= maxLen <= blockEnd - pos`,
-		// so `[cand + matchLen, cand + matchLen + 16)` lies within the pinned `data` buffer.
-		let va = unsafe simd.U8x16.Load(data + cand + matchLen)
-		// SAFETY: `matchLen + 16 <= maxLen <= blockEnd - pos` guarantees `[pos + matchLen, pos + matchLen + 16)` is in bounds.
-		let vb = unsafe simd.U8x16.Load(data + pos + matchLen)
-		let eq = va.EqMask(vb)
-		if eq != 0xFFFFu32 {
-			return matchLen + bits.TrailingZeros32(~eq)
+	@NoGC
+	@Unsafe
+	@Inline
+	fun ReadU64LEPtr(p: *U8) -> U64 {
+		(p as *U64)[0]
+	}
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun WriteU32LEPtr(p: *U8, v: U32) {
+		(p as *U32)[0] = v
+	}
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun WriteU64Ptr(p: *U8, v: U64) {
+		(p as *U64)[0] = v
+	}
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun Hash3(data: *U8, pos: I64, hashMask: I64) -> I64 {
+		let b0 = data[pos] as I64
+		let b1 = data[pos + 1] as I64
+		let b2 = data[pos + 2] as I64
+		((((b0 << 10) ^ (b1 << 5) ^ b2) * 506832829) >> 17) & hashMask
+	}
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun MatchLengthSimd(data: *U8, cand: I64, pos: I64, maxLen: I64) -> I64 {
+		var matchLen: I64 = 2
+		for matchLen + 8 <= maxLen {
+			let a = ReadU64LEPtr(data + cand + matchLen)
+			let b = ReadU64LEPtr(data + pos + matchLen)
+			if a != b {
+				return matchLen + (bits.TrailingZeros64(a ^ b) >> 3)
+			}
+			matchLen += 8
 		}
-		matchLen += 16
+		for matchLen < maxLen && data[cand + matchLen] == data[pos + matchLen] {
+			matchLen += 1
+		}
+		matchLen
 	}
-	for matchLen < maxLen && data[cand + matchLen] == data[pos + matchLen] {
-		matchLen += 1
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64 && BuildTarget.ARCH != .Wasm32) {
+	@NoGC
+	@Unsafe
+	@Inline
+	fun ReadU32LEPtr(p: *U8) -> U32 {
+		(p[0] as U32) | ((p[1] as U32) << 8u32) | ((p[2] as U32) << 16u32) | ((p[3] as U32) << 24u32)
 	}
-	matchLen
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun ReadU64LEPtr(p: *U8) -> U64 {
+		let lo = ReadU32LEPtr(p) as U64
+		let hi = ReadU32LEPtr(p + 4) as U64
+		lo | (hi << 32u64)
+	}
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun WriteU32LEPtr(p: *U8, v: U32) {
+		p[0] = (v & 0xFFu32) as U8
+		p[1] = ((v >> 8u32) & 0xFFu32) as U8
+		p[2] = ((v >> 16u32) & 0xFFu32) as U8
+		p[3] = ((v >> 24u32) & 0xFFu32) as U8
+	}
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun WriteU64Ptr(p: *U8, v: U64) {
+		mem.WriteUnaligned[U64](p as *U64, v)
+	}
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun Hash3(data: *U8, pos: I64, hashMask: I64) -> I64 {
+		let b0 = data[pos] as I64
+		let b1 = data[pos + 1] as I64
+		let b2 = data[pos + 2] as I64
+		((((b0 << 10) ^ (b1 << 5) ^ b2) * 506832829) >> 17) & hashMask
+	}
+
+	@NoGC
+	@Unsafe
+	@Inline
+	fun MatchLengthSimd(data: *U8, cand: I64, pos: I64, maxLen: I64) -> I64 {
+		var matchLen: I64 = 2
+		for matchLen + 16 <= maxLen {
+			let va = unsafe simd.U8x16.Load(data + cand + matchLen)
+			let vb = unsafe simd.U8x16.Load(data + pos + matchLen)
+			let eq = va.EqMask(vb)
+			if eq != 0xFFFFu32 {
+				return matchLen + bits.TrailingZeros32(~eq)
+			}
+			matchLen += 16
+		}
+		for matchLen < maxLen && data[cand + matchLen] == data[pos + matchLen] {
+			matchLen += 1
+		}
+		matchLen
+	}
 }
 
 @NoGC
 @Unsafe
-fun FindBestMatch(
+@Inline
+fun Hash4(data: *U8, pos: I64, hashMask: I64) -> I64 {
+	let v = ReadU32LEPtr(data + pos)
+	(((v * 2654435761u32) >> 17u32) as I64) & hashMask
+}
+
+@NoGC
+@Unsafe
+fun SlideHashTablesU16(head: *U16, hashSize: I64, prev: *U16, prevSize: I64, delta: U16) {
+	var i: I64 = 0
+	for i < hashSize {
+		let v = head[i]
+		head[i] = if v > delta { v - delta } else { 0u16 }
+		i += 1
+	}
+	i = 0
+	for i < prevSize {
+		let v = prev[i]
+		prev[i] = if v > delta { v - delta } else { 0u16 }
+		i += 1
+	}
+}
+
+@NoGC
+@Unsafe
+fun FindBestMatchU16(
 	data: *U8,
 	pos: I64,
+	basePos: I64,
 	blockEnd: I64,
-	headPos: I64,
-	prev: *I64,
+	headRel: I64,
+	prev: *U16,
 	prevMask: I64,
 	maxChain: I64,
 	niceLen: I64,
 ) -> struct(I64, I64) {
-	if headPos < 0 {
+	if headRel <= 0 {
 		return .(0, 0)
 	}
 	var maxLen = blockEnd - pos
@@ -394,20 +511,23 @@ fun FindBestMatch(
 		return .(0, 0)
 	}
 
-	let minCandidate = if pos > WINDOW_SIZE {
-		pos - WINDOW_SIZE
+	let relPos = pos - basePos
+	let minRel = if relPos > WINDOW_SIZE {
+		relPos - WINDOW_SIZE
 	} else {
-		0
+		1
 	}
 	var bestLen: I64 = MIN_MATCH - 1
 	var bestDist: I64 = 0
-	var cand = headPos
+	var candRel = headRel
 	var chain = maxChain
 	let b0 = data[pos]
 	let b1 = data[pos + 1]
+	var targetByte = data[pos + bestLen]
 
-	for cand >= minCandidate && chain > 0 {
-		if data[cand + bestLen] == data[pos + bestLen] && data[cand] == b0 && data[cand + 1] == b1 {
+	for candRel >= minRel && chain > 0 {
+		let cand = basePos + candRel
+		if data[cand + bestLen] == targetByte && data[cand] == b0 && data[cand + 1] == b1 {
 			let matchLen = MatchLengthSimd(data, cand, pos, maxLen)
 			if matchLen > bestLen {
 				bestLen = matchLen
@@ -415,13 +535,14 @@ fun FindBestMatch(
 				if bestLen >= maxLen || bestLen >= niceLen {
 					break
 				}
+				targetByte = data[pos + bestLen]
 			}
 		}
-		let nextCand = prev[cand & prevMask]
-		if nextCand >= cand {
+		let nextRel = prev[cand & prevMask] as I64
+		if nextRel >= candRel {
 			break
 		}
-		cand = nextCand
+		candRel = nextRel
 		chain -= 1
 	}
 

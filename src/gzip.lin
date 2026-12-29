@@ -120,11 +120,15 @@ fun WriteU32LE(out: List[U8], val: U32) {
 	out.Push(((val >> 24u32) & 0xFFu32) as U8)
 }
 
-fun ReadU32LE(data: List[U8], pos: I64) -> U32 ! GzipError {
-	match bits.ReadU32LE(data.AsSlice(), pos) {
+fun ReadU32LESlice(data: Slice[U8], pos: I64) -> U32 ! GzipError {
+	match bits.ReadU32LE(data, pos) {
 		.Some(v) => .Ok(v)
 		.None => .Err(GzipError.New(.Truncated, "gzip: truncated 32-bit field"))
 	}
+}
+
+fun ReadU32LE(data: List[U8], pos: I64) -> U32 ! GzipError {
+	ReadU32LESlice(data.AsSlice(), pos)
 }
 
 fun HasNonNulBytes(s: String) -> Bool {
@@ -150,8 +154,7 @@ fun AppendZeroTerminatedClean(out: List[U8], s: String) {
 	out.Push(0 as U8)
 }
 
-/// Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` and compression `level`.
-pub fun GzipCompressWithMetaLevel(data: List[U8], meta: GzipMetadata, level: I64) -> List[U8] {
+fun GzipCompressSliceWithMetaLevel(data: Slice[U8], meta: GzipMetadata, level: I64) -> List[U8] {
 	var lvl = level
 	if lvl < 0 {
 		lvl = 6
@@ -194,13 +197,18 @@ pub fun GzipCompressWithMetaLevel(data: List[U8], meta: GzipMetadata, level: I64
 		AppendZeroTerminatedClean(out, meta.comment)
 	}
 
-	DeflateCompressLevelInto(data, lvl, out)
+	unsafe DeflateCompressLevelSliceInto(data, lvl, out)
 
-	let crc = Crc32(data)
+	let crc = Crc32RangeSlice(data, 0, data.Len())
 	let isize = ((data.Len() as U64) & (0xFFFFFFFF as U64)) as U32
 	WriteU32LE(out, crc)
 	WriteU32LE(out, isize)
 	out
+}
+
+/// Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` and compression `level`.
+pub fun GzipCompressWithMetaLevel(data: List[U8], meta: GzipMetadata, level: I64) -> List[U8] {
+	GzipCompressSliceWithMetaLevel(data.AsSlice(), meta, level)
 }
 
 /// Compresses raw `data` into an RFC 1952 `.gz` stream with explicit `GzipMetadata` at default compression level `6`.
@@ -218,7 +226,7 @@ pub fun GzipCompressLevel(data: List[U8], level: I64) -> List[U8] {
 	GzipCompressWithMetaLevel(data, GzipMetadata{}, level)
 }
 
-fun ReadZeroTerminatedString(data: List[U8], startPos: I64) -> struct(String, I64) ! GzipError {
+fun ReadZeroTerminatedStringSlice(data: Slice[U8], startPos: I64) -> struct(String, I64) ! GzipError {
 	let sb = StringBuilder.New()
 	var pos = startPos
 	for pos < data.Len() {
@@ -232,7 +240,7 @@ fun ReadZeroTerminatedString(data: List[U8], startPos: I64) -> struct(String, I6
 	.Err(GzipError.New(.Truncated, "gzip: unterminated zero-terminated string in gzip header"))
 }
 
-fun ParseGzipMemberHeader(data: List[U8], startPos: I64) -> struct(GzipMetadata, I64) ! GzipError {
+fun ParseGzipMemberHeaderSlice(data: Slice[U8], startPos: I64) -> struct(GzipMetadata, I64) ! GzipError {
 	if startPos + GZIP_HEADER_LEN > data.Len() {
 		return .Err(GzipError.New(.Truncated, "gzip: truncated 10-byte gzip header"))
 	}
@@ -247,7 +255,7 @@ fun ParseGzipMemberHeader(data: List[U8], startPos: I64) -> struct(GzipMetadata,
 		return .Err(GzipError.New(.InvalidHeader, "gzip: non-zero reserved gzip header flag bits"))
 	}
 
-	let mtime = try ReadU32LE(data, startPos + 4)
+	let mtime = try ReadU32LESlice(data, startPos + 4)
 	let os = data[startPos + 9]
 	var pos = startPos + GZIP_HEADER_LEN
 	var filename = ""
@@ -266,13 +274,13 @@ fun ParseGzipMemberHeader(data: List[U8], startPos: I64) -> struct(GzipMetadata,
 	}
 
 	if (flg & FNAME) != 0 {
-		let nr = try ReadZeroTerminatedString(data, pos)
+		let nr = try ReadZeroTerminatedStringSlice(data, pos)
 		filename = nr.0
 		pos = nr.1
 	}
 
 	if (flg & FCOMMENT) != 0 {
-		let cr = try ReadZeroTerminatedString(data, pos)
+		let cr = try ReadZeroTerminatedStringSlice(data, pos)
 		comment = cr.0
 		pos = cr.1
 	}
@@ -282,7 +290,7 @@ fun ParseGzipMemberHeader(data: List[U8], startPos: I64) -> struct(GzipMetadata,
 			return .Err(GzipError.New(.Truncated, "gzip: truncated FHCRC header CRC16 field"))
 		}
 		let expectedCrc16 = (data[pos] as U32) | ((data[pos + 1] as U32) << 8)
-		let hdrCrc = Crc32RangeSlice(data.AsSlice(), startPos, pos) & 0xFFFFu32
+		let hdrCrc = Crc32RangeSlice(data, startPos, pos) & 0xFFFFu32
 		if hdrCrc != expectedCrc16 {
 			return .Err(GzipError.New(.InvalidChecksum, "gzip: header CRC16 (FHCRC) mismatch"))
 		}
@@ -303,11 +311,11 @@ pub fun GzipReadHeader(data: List[U8]) -> GzipMetadata ! GzipError {
 	if data.Len() < GZIP_MIN_LEN {
 		return .Err(GzipError.New(.Truncated, "gzip: stream too short"))
 	}
-	let parsed = try ParseGzipMemberHeader(data, 0)
+	let parsed = try ParseGzipMemberHeaderSlice(data.AsSlice(), 0)
 	.Ok(parsed.0)
 }
 
-fun GzipDecompressWithMetaInternal(data: List[U8], maxOutput: I64) -> struct(List[U8], GzipMetadata) ! GzipError {
+fun GzipDecompressSliceWithMetaInternal(data: Slice[U8], maxOutput: I64) -> struct(List[U8], GzipMetadata) ! GzipError {
 	if data.Len() < GZIP_MIN_LEN {
 		return .Err(GzipError.New(.Truncated, "gzip: stream too short"))
 	}
@@ -317,7 +325,7 @@ fun GzipDecompressWithMetaInternal(data: List[U8], maxOutput: I64) -> struct(Lis
 	var pos: I64 = 0
 
 	for pos < data.Len() {
-		let hdrRes = try ParseGzipMemberHeader(data, pos)
+		let hdrRes = try ParseGzipMemberHeaderSlice(data, pos)
 		if isFirst {
 			firstMeta = hdrRes.0
 			isFirst = false
@@ -325,14 +333,14 @@ fun GzipDecompressWithMetaInternal(data: List[U8], maxOutput: I64) -> struct(Lis
 		pos = hdrRes.1
 
 		let memberStart = totalOut.Len()
-		pos = try DeflateDecompressIntoWithLimit(data, pos, totalOut, maxOutput)
+		pos = try DeflateDecompressSliceIntoWithLimit(data, pos, totalOut, maxOutput)
 		let memberLen = totalOut.Len() - memberStart
 
 		if pos + GZIP_TRAILER_LEN > data.Len() {
 			return .Err(GzipError.New(.Truncated, "gzip: truncated 8-byte CRC32/ISIZE trailer"))
 		}
-		let expectedCrc = try ReadU32LE(data, pos)
-		let expectedISize = try ReadU32LE(data, pos + 4)
+		let expectedCrc = try ReadU32LESlice(data, pos)
+		let expectedISize = try ReadU32LESlice(data, pos + 4)
 		pos += GZIP_TRAILER_LEN
 
 		let actualCrc = Crc32RangeSlice(totalOut.AsSlice(), memberStart, totalOut.Len())
@@ -346,6 +354,35 @@ fun GzipDecompressWithMetaInternal(data: List[U8], maxOutput: I64) -> struct(Lis
 	}
 
 	.Ok(.(totalOut, firstMeta))
+}
+
+fun GzipDecompressWithMetaInternal(data: List[U8], maxOutput: I64) -> struct(List[U8], GzipMetadata) ! GzipError {
+	GzipDecompressSliceWithMetaInternal(data.AsSlice(), maxOutput)
+}
+
+/// Zero-copy slice entry point: compresses a read-only `Slice[U8]` into an RFC 1952 `.gz` stream at default level `6`.
+pub fun CompressSlice(data: Slice[U8]) -> List[U8] {
+	GzipCompressSliceWithMetaLevel(data, GzipMetadata{}, 6)
+}
+
+/// Zero-copy slice entry point: compresses a read-only `Slice[U8]` into an RFC 1952 `.gz` stream at `level`.
+pub fun CompressSliceLevel(data: Slice[U8], level: I64) -> List[U8] {
+	GzipCompressSliceWithMetaLevel(data, GzipMetadata{}, level)
+}
+
+/// Zero-copy slice entry point: decompresses an RFC 1952 `.gz` byte slice using `DEFAULT_MAX_OUTPUT_BYTES`.
+pub fun DecompressSlice(data: Slice[U8]) -> List[U8] ! GzipError {
+	let res = try GzipDecompressSliceWithMetaInternal(data, DEFAULT_MAX_OUTPUT_BYTES)
+	.Ok(res.0)
+}
+
+/// Zero-copy slice entry point: decompresses an RFC 1952 `.gz` byte slice, failing closed if output exceeds `maxOutputBytes`.
+pub fun DecompressSliceBounded(data: Slice[U8], maxOutputBytes: I64) -> List[U8] ! GzipError {
+	if maxOutputBytes < 0 {
+		return .Err(GzipError.New(.LimitExceeded, "gzip: decompression output limit cannot be negative"))
+	}
+	let res = try GzipDecompressSliceWithMetaInternal(data, maxOutputBytes)
+	.Ok(res.0)
 }
 
 /// Decompresses an RFC 1952 `.gz` stream (including concatenated multi-member streams, `FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`, and little-endian CRC-32 + `ISIZE` mod 2^32 verification) and returns `(bytes, firstMemberMetadata)`.

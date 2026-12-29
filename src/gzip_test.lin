@@ -1284,3 +1284,49 @@ fun TestCrc32AndAdler32SliceBoundaries(t: ^testing.Test) {
 		len += 1
 	}
 }
+
+@Test
+fun TestCompressDecompressSliceAndU16HashSlide(t: ^testing.Test) {
+	// Build a 160 KiB payload (> 2 * SLIDE_TRIGGER) to exercise U16 hash-table sliding
+	// across lvl=1 (fast single-probe Hash4) and lvl=6 (chained Hash3) plus zero-copy Slice APIs.
+	let n: I64 = 160000
+	let payload: List[U8] = List[U8].WithCapacity(n)
+	let chunk = b"gzip-u16-slide-window-test-0123456789-abcdefghijklmnopqrstuvwxyz-\n"
+	var i: I64 = 0
+	for i < n {
+		let b = if i % 1024 == 0 {
+			((i >> 10) & 0xFF) as U8
+		} else {
+			chunk[i % chunk.Len()]
+		}
+		payload.Push(b)
+		i += 1
+	}
+
+	let levels: List[I64] = [0, 1, 3, 6, 9]
+	for lvl in levels {
+		let gz = CompressSliceLevel(payload.AsSlice(), lvl)
+		match DecompressSlice(gz.AsSlice()) {
+			.Ok(dec) => t.Assert(EqualBytes(dec, payload), "DecompressSlice mismatch at level ${lvl}")
+			.Err(e) => t.Error("DecompressSlice failed at level ${lvl}: ${e.ToString()}")
+		}
+		match DecompressSliceBounded(gz.AsSlice(), n) {
+			.Ok(dec) => t.Assert(EqualBytes(dec, payload), "DecompressSliceBounded exact mismatch at level ${lvl}")
+			.Err(e) => t.Error("DecompressSliceBounded exact failed at level ${lvl}: ${e.ToString()}")
+		}
+		match DecompressSliceBounded(gz.AsSlice(), n - 1) {
+			.Ok(_) => t.Error("DecompressSliceBounded should fail at n-1 for level ${lvl}")
+			.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded at level ${lvl}")
+		}
+	}
+
+	let gzDefault = CompressSlice(payload.AsSlice())
+	match DecompressSliceBounded(gzDefault.AsSlice(), n) {
+		.Ok(dec) => t.Assert(EqualBytes(dec, payload), "CompressSlice default roundtrip mismatch")
+		.Err(e) => t.Error("CompressSlice default failed: ${e.ToString()}")
+	}
+	match DecompressSliceBounded(gzDefault.AsSlice(), -1) {
+		.Ok(_) => t.Error("negative limit should fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "negative limit expected LimitExceeded")
+	}
+}
