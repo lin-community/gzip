@@ -87,3 +87,37 @@ pub fun DeflateDecompressChecked(data: List[U8], maxOutput: I64) -> List[U8] ! G
 pub fun ZlibDecompressChecked(data: List[U8], maxOutput: I64) -> List[U8] ! GzipError {
 	ZlibDecompressWithLimit(data, maxOutput)
 }
+
+/// Decompresses an RFC 1952 `.gz` stream, failing closed before allocating unbounded memory
+/// if total decompressed output exceeds `maxOutputBytes`.
+pub fun DecompressBounded(data: List[U8], maxOutputBytes: I64) -> List[U8] ! GzipError {
+	GzipDecompressWithLimit(data, maxOutputBytes)
+}
+
+/// Decompresses an RFC 1952 `.gz` stream with an explicit `maxOutputBytes` output cap.
+pub fun GzipDecompressBounded(data: List[U8], maxOutputBytes: I64) -> List[U8] ! GzipError {
+	GzipDecompressWithLimit(data, maxOutputBytes)
+}
+
+/// Decompresses an RFC 1952 `.gz` stream with metadata and an explicit `maxOutputBytes` output cap.
+pub fun GzipDecompressWithMetaBounded(
+	data: List[U8],
+	maxOutputBytes: I64,
+) -> struct(List[U8], GzipMetadata) ! GzipError {
+	GzipDecompressWithMetaWithLimit(data, maxOutputBytes)
+}
+
+/// Decompresses an RFC 1952 `.gz` byte stream directly into a `String` with an explicit `maxOutputBytes` cap.
+pub fun GzipDecompressStringBounded(data: List[U8], maxOutputBytes: I64) -> String ! GzipError {
+	GzipDecompressStringWithLimit(data, maxOutputBytes)
+}
+
+/// Decompresses an RFC 1950 `zlib` stream with an explicit `maxOutputBytes` output cap.
+pub fun ZlibDecompressBounded(data: List[U8], maxOutputBytes: I64) -> List[U8] ! GzipError {
+	ZlibDecompressWithLimit(data, maxOutputBytes)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE bitstream with an explicit `maxOutputBytes` output cap.
+pub fun DeflateDecompressBounded(data: List[U8], maxOutputBytes: I64) -> List[U8] ! GzipError {
+	DeflateDecompressWithLimit(data, maxOutputBytes)
+}

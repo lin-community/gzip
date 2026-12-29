@@ -110,9 +110,22 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 	let prev = NewFilledI64List(prevSize, 0xFF as U8)
 
 	let tokenCap = if dataLen < 1024 { dataLen } else { 1024 }
-	let tokens: List[LzToken] = List[LzToken].WithCapacity(tokenCap)
-	let litLenFreq = NewFilledI64List(286, 0 as U8)
-	let distFreq = NewFilledI64List(30, 0 as U8)
+	// Packed LZ77 tokens (4 bytes/token vs 24-byte struct):
+	// bit 31 == 0: literal byte (0..255)
+	// bit 31 == 1: match with ((len - 3) << 16) | (dist - 1)
+	let tokens: List[U32] = List[U32].WithCapacity(tokenCap)
+	var litLenFreq: Array[I64, 286] = Array[I64, 286].Zero()
+	var distFreq: Array[I64, 30] = Array[I64, 30].Zero()
+	var clFreq: Array[I64, 19] = Array[I64, 19].Zero()
+	// Scratch buffers reused across blocks to avoid per-block heap allocations.
+	let dynLitLengths: List[I64] = []
+	let dynDistLengths: List[I64] = []
+	let combinedLengths: List[I64] = []
+	let rleTokens: List[RleToken] = []
+	let clLengths: List[I64] = []
+	let clRev: List[I64] = []
+	let dynLitRev: List[I64] = []
+	let dynDistRev: List[I64] = []
 	var s: I64 = 0
 
 	var writer = BitWriter.Into(out)
@@ -170,7 +183,7 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 					)
 					if mNext.0 > matchLen + 1 {
 						let lit = dataPtr[pos] as I64
-						tokens.Push(LzToken{ isMatch: false; litOrLen: lit; dist: 0 })
+						tokens.Push(lit as U32)
 						litLenFreq.Set(lit, litLenFreq[lit] + 1)
 						pos += 1
 						continue
@@ -178,7 +191,8 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 				}
 
 				if matchLen >= MIN_MATCH {
-					tokens.Push(LzToken{ isMatch: true; litOrLen: matchLen; dist: matchDist })
+					let packed: U32 = 0x80000000u32 | (((matchLen - 3) as U32) << 16u32) | ((matchDist - 1) as U32)
+					tokens.Push(packed)
 					let lenSym = LEN_SYM_BY_LEN[matchLen]
 					let distSym = if matchDist <= 512 {
 						DIST_SYM_LO[matchDist - 1]
@@ -201,7 +215,7 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 					pos += matchLen
 				} else {
 					let lit = dataPtr[pos] as I64
-					tokens.Push(LzToken{ isMatch: false; litOrLen: lit; dist: 0 })
+					tokens.Push(lit as U32)
 					litLenFreq.Set(lit, litLenFreq[lit] + 1)
 					pos += 1
 				}
@@ -237,59 +251,65 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 				s += 1
 			}
 
-			let dynLitLengths = BuildLimitedCodeLengths(litLenFreq, 15)
-			let dynDistLengths = BuildLimitedCodeLengths(distFreq, 15)
+			// For tiny blocks (<= 16 bytes), dynamic Huffman header overhead cannot beat fixed/stored.
+			var dynBits: I64 = fixedBits + 1
+			var hlit: I64 = 257
+			var hdist: I64 = 1
+			var hclen: I64 = 4
+			if blockLen > 16 {
+				BuildLimitedCodeLengthsInto(litLenFreq.AsSlice(), 15, dynLitLengths)
+				BuildLimitedCodeLengthsInto(distFreq.AsSlice(), 15, dynDistLengths)
 
-			var hlit: I64 = 286
-			for hlit > 257 && dynLitLengths[hlit - 1] == 0 {
-				hlit -= 1
-			}
-			var hdist: I64 = 30
-			for hdist > 1 && dynDistLengths[hdist - 1] == 0 {
-				hdist -= 1
-			}
-
-			let combinedLengths: List[I64] = List[I64].WithCapacity(hlit + hdist)
-			combinedLengths.AppendSlice(dynLitLengths[0..hlit])
-			combinedLengths.AppendSlice(dynDistLengths[0..hdist])
-
-			let rleTokens = EncodeCodeLengthRle(combinedLengths)
-			let clFreq: List[I64] = List[I64].WithCapacity(19)
-			s = 0
-			for s < 19 {
-				clFreq.Push(0)
-				s += 1
-			}
-			for rt in rleTokens {
-				clFreq.Set(rt.sym, clFreq[rt.sym] + 1)
-			}
-			let clLengths = BuildLimitedCodeLengths(clFreq, 7)
-
-			var hclen: I64 = 19
-			for hclen > 4 && clLengths[CL_ORDER[hclen - 1]] == 0 {
-				hclen -= 1
-			}
-
-			var dynBits: I64 = 3 + 5 + 5 + 4 + hclen * 3
-			for rt in rleTokens {
-				dynBits += clLengths[rt.sym] + rt.extraBits
-			}
-			s = 0
-			for s < 286 {
-				let f = litLenFreq[s]
-				if f > 0 {
-					let extra = if s >= 257 { LEN_EXTRA[s - 257] } else { 0 }
-					dynBits += f * (dynLitLengths[s] + extra)
+				hlit = 286
+				for hlit > 257 && dynLitLengths[hlit - 1] == 0 {
+					hlit -= 1
 				}
-				s += 1
-			}
-			s = 0
-			for s < 30 {
-				let f = distFreq[s]
-				if f > 0 {
-					dynBits += f * (dynDistLengths[s] + DIST_EXTRA[s])
+				hdist = 30
+				for hdist > 1 && dynDistLengths[hdist - 1] == 0 {
+					hdist -= 1
 				}
-				s += 1
+
+				combinedLengths.Clear()
+				combinedLengths.AppendSlice(dynLitLengths[0..hlit])
+				combinedLengths.AppendSlice(dynDistLengths[0..hdist])
+
+				EncodeCodeLengthRleInto(combinedLengths.AsSlice(), rleTokens)
+				s = 0
+				for s < 19 {
+					clFreq.Set(s, 0)
+					s += 1
+				}
+				for rt in rleTokens {
+					clFreq.Set(rt.sym, clFreq[rt.sym] + 1)
+				}
+				BuildLimitedCodeLengthsInto(clFreq.AsSlice(), 7, clLengths)
+
+				hclen = 19
+				for hclen > 4 && clLengths[CL_ORDER[hclen - 1]] == 0 {
+					hclen -= 1
+				}
+
+				dynBits = 3 + 5 + 5 + 4 + hclen * 3
+				for rt in rleTokens {
+					dynBits += clLengths[rt.sym] + rt.extraBits
+				}
+				s = 0
+				for s < 286 {
+					let f = litLenFreq[s]
+					if f > 0 {
+						let extra = if s >= 257 { LEN_EXTRA[s - 257] } else { 0 }
+						dynBits += f * (dynLitLengths[s] + extra)
+					}
+					s += 1
+				}
+				s = 0
+				for s < 30 {
+					let f = distFreq[s]
+					if f > 0 {
+						dynBits += f * (dynDistLengths[s] + DIST_EXTRA[s])
+					}
+					s += 1
+				}
 			}
 
 			if storedBits <= fixedBits && storedBits <= dynBits {
@@ -302,9 +322,11 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 				writer.WriteBits(if isFinal { 1 } else { 0 }, 1)
 				writer.WriteBits(1, 2)
 				for tok in tokens {
-					if tok.isMatch {
-						let le = EncodeLengthFast(tok.litOrLen)
-						let de = EncodeDistanceFast(tok.dist)
+					if (tok & 0x80000000u32) != 0u32 {
+						let length = ((tok >> 16u32) & 0xFFu32) as I64 + 3
+						let dist = (tok & 0x7FFFu32) as I64 + 1
+						let le = EncodeLengthFast(length)
+						let de = EncodeDistanceFast(dist)
 						writer.WriteBits(FIXED_LIT_REV[le.0], FIXED_LIT_LENGTHS[le.0])
 						if le.2 > 0 {
 							writer.WriteBits(le.1, le.2)
@@ -314,15 +336,15 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 							writer.WriteBits(de.1, de.2)
 						}
 					} else {
-						let lit = tok.litOrLen
+						let lit = tok as I64
 						writer.WriteBits(FIXED_LIT_REV[lit], FIXED_LIT_LENGTHS[lit])
 					}
 				}
 				writer.WriteBits(FIXED_LIT_REV[256], FIXED_LIT_LENGTHS[256])
 			} else {
-				let clRev = BuildCanonicalReversedCodes(clLengths)
-				let dynLitRev = BuildCanonicalReversedCodes(dynLitLengths)
-				let dynDistRev = BuildCanonicalReversedCodes(dynDistLengths)
+				BuildCanonicalReversedCodesInto(clLengths.AsSlice(), clRev)
+				BuildCanonicalReversedCodesInto(dynLitLengths.AsSlice(), dynLitRev)
+				BuildCanonicalReversedCodesInto(dynDistLengths.AsSlice(), dynDistRev)
 
 				writer.WriteBits(if isFinal { 1 } else { 0 }, 1)
 				writer.WriteBits(2, 2)
@@ -341,9 +363,11 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 					}
 				}
 				for tok in tokens {
-					if tok.isMatch {
-						let le = EncodeLengthFast(tok.litOrLen)
-						let de = EncodeDistanceFast(tok.dist)
+					if (tok & 0x80000000u32) != 0u32 {
+						let length = ((tok >> 16u32) & 0xFFu32) as I64 + 3
+						let dist = (tok & 0x7FFFu32) as I64 + 1
+						let le = EncodeLengthFast(length)
+						let de = EncodeDistanceFast(dist)
 						writer.WriteBits(dynLitRev[le.0], dynLitLengths[le.0])
 						if le.2 > 0 {
 							writer.WriteBits(le.1, le.2)
@@ -353,7 +377,7 @@ fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 							writer.WriteBits(de.1, de.2)
 						}
 					} else {
-						let lit = tok.litOrLen
+						let lit = tok as I64
 						writer.WriteBits(dynLitRev[lit], dynLitLengths[lit])
 					}
 				}

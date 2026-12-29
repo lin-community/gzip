@@ -4,18 +4,29 @@ import core.bits
 // Zero escaping raw pointers — safe under any future moving GC.
 struct HuffmanDecoder {
 	maxBits: I64
+	mask: U64
 	fixedKind: U8
 	dynTable: ?List[I64]
 }
 
 @NoGC
 fun FixedLitDecoder() -> HuffmanDecoder {
-	HuffmanDecoder{ maxBits: 9; fixedKind: 1u8; dynTable: .None }
+	HuffmanDecoder{
+		maxBits: 9
+		mask: 0x1FFu64
+		fixedKind: 1u8
+		dynTable: .None
+	}
 }
 
 @NoGC
 fun FixedDistDecoder() -> HuffmanDecoder {
-	HuffmanDecoder{ maxBits: 5; fixedKind: 2u8; dynTable: .None }
+	HuffmanDecoder{
+		maxBits: 5
+		mask: 0x1Fu64
+		fixedKind: 2u8
+		dynTable: .None
+	}
 }
 
 fun BuildHuffmanDecoder(lengths: Slice[I64], allowEmpty: Bool) -> HuffmanDecoder ! GzipError {
@@ -41,7 +52,12 @@ fun BuildHuffmanDecoder(lengths: Slice[I64], allowEmpty: Bool) -> HuffmanDecoder
 
 	if totalUsed == 0 {
 		if allowEmpty {
-			return .Ok(HuffmanDecoder{ maxBits: 0; fixedKind: 0u8; dynTable: .None })
+			return .Ok(HuffmanDecoder{
+				maxBits: 0
+				mask: 0u64
+				fixedKind: 0u8
+				dynTable: .None
+			})
 		}
 		return .Err(GzipError.New(.InvalidStream, "gzip: empty Huffman tree"))
 	}
@@ -55,7 +71,7 @@ fun BuildHuffmanDecoder(lengths: Slice[I64], allowEmpty: Bool) -> HuffmanDecoder
 		}
 		bits += 1
 	}
-	if left > 0 && totalUsed != 1 {
+	if left > 0 && (totalUsed != 1 || maxBits != 1) {
 		return .Err(GzipError.New(.InvalidStream, "gzip: incomplete Huffman tree"))
 	}
 
@@ -105,10 +121,16 @@ fun BuildHuffmanDecoder(lengths: Slice[I64], allowEmpty: Bool) -> HuffmanDecoder
 		}
 	}
 
-	.Ok(HuffmanDecoder{ maxBits: maxBits; fixedKind: 0u8; dynTable: .Some(table) })
+	let mask: U64 = ((1 as U64) << (maxBits as U64)) - 1 as U64
+	.Ok(HuffmanDecoder{
+		maxBits: maxBits
+		mask: mask
+		fixedKind: 0u8
+		dynTable: .Some(table)
+	})
 }
 
-fun BuildCanonicalReversedCodesSlice(lengths: Slice[I64]) -> List[I64] {
+fun BuildCanonicalReversedCodesInto(lengths: Slice[I64], revCodes: List[I64]) {
 	var blCount: Array[I64, 16] = Array[I64, 16].Zero()
 	let n = lengths.Len()
 	var i: I64 = 0
@@ -129,8 +151,12 @@ fun BuildCanonicalReversedCodesSlice(lengths: Slice[I64]) -> List[I64] {
 		bits += 1
 	}
 
-	let revCodes: List[I64] = List[I64].WithCapacity(n)
-	// SAFETY: `revCodes` was allocated with `WithCapacity(n)` and every element `0..n` is initialized in the loop below before returning.
+	revCodes.Clear()
+	if n == 0 {
+		return
+	}
+	revCodes.Reserve(n)
+	// SAFETY: `revCodes` was cleared and reserved for at least `n` elements; every element `0..n` is written below before returning.
 	unsafe revCodes.SetLen(n)
 	fixed (revCodes) {
 		// SAFETY: `revCodes` is pinned by `fixed (revCodes)` with capacity at least `n`.
@@ -154,6 +180,11 @@ fun BuildCanonicalReversedCodesSlice(lengths: Slice[I64]) -> List[I64] {
 			i += 1
 		}
 	}
+}
+
+fun BuildCanonicalReversedCodesSlice(lengths: Slice[I64]) -> List[I64] {
+	let revCodes: List[I64] = List[I64].WithCapacity(lengths.Len())
+	BuildCanonicalReversedCodesInto(lengths, revCodes)
 	revCodes
 }
 

@@ -24,19 +24,22 @@ def BitReader {
 	@NoGC
 	@Inline
 	fun FillBits(var self) {
-		let n = self.data.Len()
-		if self.bitCount <= 24 && self.bytePos + 4 <= n {
-			let p = self.bytePos
-			let w: U64 = (self.data[p] as U64) | ((self.data[p + 1] as U64) << 8u64) |
-				((self.data[p + 2] as U64) << 16u64) | ((self.data[p + 3] as U64) << 24u64)
-			self.bitBuf = self.bitBuf | (w << (self.bitCount as U64))
-			self.bytePos += 4
-			self.bitCount += 32
-		}
-		for self.bitCount <= 48 && self.bytePos < n {
-			self.bitBuf = self.bitBuf | ((self.data[self.bytePos] as U64) << (self.bitCount as U64))
-			self.bytePos += 1
-			self.bitCount += 8
+		if self.bitCount <= 24 {
+			let n = self.data.Len()
+			if self.bytePos + 4 <= n {
+				let p = self.bytePos
+				let w: U64 = (self.data[p] as U64) | ((self.data[p + 1] as U64) << 8u64) |
+					((self.data[p + 2] as U64) << 16u64) | ((self.data[p + 3] as U64) << 24u64)
+				self.bitBuf = self.bitBuf | (w << (self.bitCount as U64))
+				self.bytePos += 4
+				self.bitCount += 32
+			} else {
+				for self.bitCount <= 48 && self.bytePos < n {
+					self.bitBuf = self.bitBuf | ((self.data[self.bytePos] as U64) << (self.bitCount as U64))
+					self.bytePos += 1
+					self.bitCount += 8
+				}
+			}
 		}
 	}
 
@@ -67,8 +70,7 @@ def BitReader {
 		if self.bitCount == 0 {
 			return .Err(GzipError.New(.Truncated, "gzip: unexpected end of deflate bitstream"))
 		}
-		let mask: U64 = ((1 as U64) << (dec.maxBits as U64)) - 1 as U64
-		let idx = (self.bitBuf & mask) as I64
+		let idx = (self.bitBuf & dec.mask) as I64
 		let entry = if dec.fixedKind == 1u8 {
 			FIXED_LIT_DEC_TABLE[idx]
 		} else if dec.fixedKind == 2u8 {
@@ -128,7 +130,12 @@ def BitReader {
 		var cap = out.Cap()
 		if outLen == 0 {
 			if cap <= 0 {
-				out.Reserve(64)
+				let initCap = if maxOutput >= 0 && maxOutput < 64 {
+					if maxOutput == 0 { 1 } else { maxOutput }
+				} else {
+					64
+				}
+				out.Reserve(initCap)
 				cap = out.Cap()
 			}
 			// SAFETY: `cap >= 1` is ensured above; len is temporarily bumped to 1 so `AsPtr` returns a non-null buffer pointer, and `defer` restores the initialized `outLen`.
@@ -265,6 +272,9 @@ fun DeflateDecompressIntoWithLimit(data: List[U8], startOffset: I64, out: List[U
 			let hclen = try reader.ReadBits(4) + 4
 			if hlit > 286 {
 				return .Err(GzipError.New(.InvalidStream, "gzip: invalid HLIT (> 286) in dynamic Huffman block"))
+			}
+			if hdist > 30 {
+				return .Err(GzipError.New(.InvalidStream, "gzip: invalid HDIST (> 30) in dynamic Huffman block"))
 			}
 
 			var clLengths: Array[I64, 19] = Array[I64, 19].Zero()

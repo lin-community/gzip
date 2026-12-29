@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,7 +13,7 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `.Users.xcmrfc.GolandProjects.lin-community.gzip.src`
+## Module `gzip`
 Structured error types and `*Checked` wrappers for `gzip`.
 - `pub fun DeflateDecompress(data: List[U8]) -> Result[List[U8],GzipError]` — Decompresses a raw RFC 1951 DEFLATE bitstream into uncompressed bytes.
 - `pub fun DeflateDecompressWithLimit(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses a raw RFC 1951 DEFLATE bitstream, failing if decompressed output exceeds `maxOutput` bytes.
@@ -27,6 +27,12 @@ Structured error types and `*Checked` wrappers for `gzip`.
 - `pub fun GzipDecompressChecked(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses a gzip stream with explicit `maxOutput`, returning a structured `GzipError`.
 - `pub fun DeflateDecompressChecked(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses a DEFLATE stream with explicit `maxOutput`, returning a structured `GzipError`.
 - `pub fun ZlibDecompressChecked(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses a zlib stream with explicit `maxOutput`, returning a structured `GzipError`.
+- `pub fun DecompressBounded(data: List[U8], maxOutputBytes: I64) -> Result[List[U8],GzipError]` — Decompresses an RFC 1952 `.gz` stream, failing closed before allocating unbounded memory
+- `pub fun GzipDecompressBounded(data: List[U8], maxOutputBytes: I64) -> Result[List[U8],GzipError]` — Decompresses an RFC 1952 `.gz` stream with an explicit `maxOutputBytes` output cap.
+- `pub fun GzipDecompressWithMetaBounded(data: List[U8], maxOutputBytes: I64) -> Result[AnonPos(List[U8],GzipMetadata),GzipError]` — Decompresses an RFC 1952 `.gz` stream with metadata and an explicit `maxOutputBytes` output cap.
+- `pub fun GzipDecompressStringBounded(data: List[U8], maxOutputBytes: I64) -> Result[String,GzipError]` — Decompresses an RFC 1952 `.gz` byte stream directly into a `String` with an explicit `maxOutputBytes` cap.
+- `pub fun ZlibDecompressBounded(data: List[U8], maxOutputBytes: I64) -> Result[List[U8],GzipError]` — Decompresses an RFC 1950 `zlib` stream with an explicit `maxOutputBytes` output cap.
+- `pub fun DeflateDecompressBounded(data: List[U8], maxOutputBytes: I64) -> Result[List[U8],GzipError]` — Decompresses a raw RFC 1951 DEFLATE bitstream with an explicit `maxOutputBytes` output cap.
 - `pub fun DeflateCompressLevel(data: List[U8], level: I64) -> List[U8]`
 - `pub fun DeflateCompress(data: List[U8]) -> List[U8]` — Compresses raw `data` into an RFC 1951 DEFLATE bitstream using default compression level `6`.
 - `pub fun ZlibCompressLevel(data: List[U8], level: I64) -> List[U8]` — Compresses raw `data` into an RFC 1950 `zlib` stream at the specified `level`.
@@ -44,6 +50,7 @@ Structured error types and `*Checked` wrappers for `gzip`.
 - `pub fun GzipDecompressWithLimit(data: List[U8], maxOutput: I64) -> Result[List[U8],GzipError]` — Decompresses an RFC 1952 `.gz` stream, failing if total decompressed output across all members exceeds `maxOutput` bytes.
 - `pub fun GzipCompressString(s: String) -> List[U8]` — Compresses UTF-8 / raw string `s` into an RFC 1952 `.gz` byte stream.
 - `pub fun GzipDecompressString(data: List[U8]) -> Result[String,GzipError]` — Decompresses an RFC 1952 `.gz` byte stream directly into a `String`.
+- `pub fun GzipDecompressStringWithLimit(data: List[U8], maxOutput: I64) -> Result[String,GzipError]` — Decompresses an RFC 1952 `.gz` byte stream directly into a `String`, failing if decompressed
 - `pub struct GzipReader[R] { /* private fields */ }` — Bounded gzip streaming reader implementing `std.io.Reader`.
 - `pub fun GzipReader.New(inner: R, maxOutput: I64) -> Result[GzipReader[R],GzipError]` — Creates a gzip streaming reader enforcing `maxOutput` bytes.
 - `pub fun GzipReader.TrailerOk(self) -> Bool` — Returns true once the full stream has been verified (CRC32 + ISIZE ok).

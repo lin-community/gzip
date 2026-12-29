@@ -15,13 +15,14 @@ Pure-Lin RFC 1951 DEFLATE, RFC 1950 `zlib`, and RFC 1952 `gzip` compression and 
 - **RFC 1952 `gzip` Wrapper (`GzipCompress`, `GzipCompressWithMeta`, `GzipDecompress`, `GzipDecompressWithMeta`, `GzipReadHeader`)**: Full support for `GzipMetadata` (`mtime`, `filename`, `comment`, `os`), `FTEXT`/`FHCRC`/`FEXTRA`/`FNAME`/`FCOMMENT` header flags, concatenated multi-member `.gz` streams (RFC 1952 §2.2), little-endian CRC-32 and `ISIZE` (`mod 2^32`) verification, plus `GzipCompressString` and `GzipDecompressString` helpers.
 - **Structured Error Model (`GzipError` / `GzipErrorKind`)**: Starting in `0.3.0`, all fallible public APIs (`DeflateDecompress*`, `ZlibDecompress*`, `GzipDecompress*`, `GzipReadHeader`, `GzipReader.New`) return `! GzipError` with `GzipErrorKind` (`.Truncated`, `.InvalidHeader`, `.InvalidChecksum`, `.InvalidStream`, `.LimitExceeded`, `.Io`), implementing `Eq` and `ToString`.
 - **SIMD Match-Length Scanning & Audited `unsafe`**: LZ77 match scanning uses portable `core.simd.U8x16` vector compares with `core.bits.TrailingZeros32` (falling back cleanly on scalar tails), and every non-test `unsafe` site is documented with a `// SAFETY:` invariant comment (zero escaping raw pointers).
-- **Bounded Decompression (`DeflateDecompressWithLimit`, `ZlibDecompressWithLimit`, `GzipDecompressWithLimit`, `GzipDecompressWithMetaWithLimit`)**: Caller-specified `maxOutput` byte caps enforced incrementally during inflation (stored blocks, literals, and LZ77 matches) so decompression bombs fail early with `.LimitExceeded` (`"gzip: decompressed output exceeds configured limit"`). Exact-limit outputs succeed; negative limits are rejected. `DeflateDecompress`, `ZlibDecompress`, `GzipDecompress`, `GzipDecompressWithMeta`, and `GzipDecompressString` enforce `DEFAULT_MAX_OUTPUT_BYTES` (256 MiB) by default; use `*WithLimit` when an explicit higher or lower cap is needed.
+- **Bounded Decompression (`DecompressBounded`, `GzipDecompressBounded`, `GzipDecompressWithMetaBounded`, `GzipDecompressStringBounded`, `ZlibDecompressBounded`, `DeflateDecompressBounded`, plus `*WithLimit` / `*Checked`)**: Caller-specified byte caps enforced incrementally during inflation (stored blocks, literals, and LZ77 matches) so decompression bombs fail closed BEFORE allocating unbounded memory with `.LimitExceeded` (`"gzip: decompressed output exceeds configured limit"`). Exact-limit outputs succeed; negative limits are rejected. `DeflateDecompress`, `ZlibDecompress`, `GzipDecompress`, `GzipDecompressWithMeta`, and `GzipDecompressString` enforce `DEFAULT_MAX_OUTPUT_BYTES` (256 MiB) by default; use `*Bounded` / `*WithLimit` when an explicit cap is needed.
+- **Bidirectional Cross-Implementation Interop**: Verified offline against both Python `gzip`/`zlib` and Node.js `zlib` across empty, 1B, ASCII, 64 KiB repetitive/bomb, 64 KiB incompressible PRNG, 155 KiB multi-block, and concatenated multi-member gzip streams.
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/gzip" = "0.3.1"
+"lin-community/gzip" = "0.3.2"
 ```
 
 ```bash
@@ -68,8 +69,8 @@ pub fun Main() -> I64 {
 		return 1
 	}
 
-	// 4. Bounded decoding rejects oversized output (e.g. decompression bombs) early
-	let bounded = match gzip.ZlibDecompressWithLimit(zStream, gzip.DEFAULT_MAX_OUTPUT_BYTES) {
+	// 4. Bounded decoding rejects oversized output (e.g. decompression bombs) before allocating
+	let bounded = match gzip.DecompressBounded(gzBytes, 65536) {
 		.Ok(b) => b
 		.Err(_) => return 1
 	}

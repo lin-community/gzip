@@ -389,3 +389,10 @@ pub fun GzipDecompressString(data: List[U8]) -> String ! GzipError {
 	let bytes = try GzipDecompress(data)
 	.Ok(BytesToString(bytes))
 }
+
+/// Decompresses an RFC 1952 `.gz` byte stream directly into a `String`, failing if decompressed
+/// output exceeds `maxOutput` bytes.
+pub fun GzipDecompressStringWithLimit(data: List[U8], maxOutput: I64) -> String ! GzipError {
+	let bytes = try GzipDecompressWithLimit(data, maxOutput)
+	.Ok(BytesToString(bytes))
+}
