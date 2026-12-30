@@ -161,6 +161,7 @@ fun EmitTokensIntoWriter(
 		writer.bitBuf = res.1
 		writer.bitCount = res.2
 	}
+	// SAFETY: `EmitTokensRawKernel` initializes all bytes in `baseLen..finalPos` and returns `baseLen <= finalPos <= writer.out.Cap()`.
 	unsafe writer.out.SetLen(finalPos)
 }
 

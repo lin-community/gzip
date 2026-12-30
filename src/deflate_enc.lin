@@ -447,6 +447,8 @@ fun EncodeCodeLengthRleInto(combined: Slice[I64], tokens: List[RleToken]) {
 	fun MatchLengthSimd(data: *U8, cand: I64, pos: I64, maxLen: I64) -> I64 {
 		var matchLen: I64 = 2
 		for matchLen + 16 <= maxLen {
+			// SAFETY: caller guarantees `data[cand..cand+maxLen]` and `data[pos..pos+maxLen]` are in-bounds;
+			// loop guard `matchLen + 16 <= maxLen` ensures both 16-byte SIMD loads are valid.
 			let va = unsafe simd.U8x16.Load(data + cand + matchLen)
 			let vb = unsafe simd.U8x16.Load(data + pos + matchLen)
 			let eq = va.EqMask(vb)

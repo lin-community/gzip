@@ -197,6 +197,7 @@ fun GzipCompressSliceWithMetaLevel(data: Slice[U8], meta: GzipMetadata, level: I
 		AppendZeroTerminatedClean(out, meta.comment)
 	}
 
+	// SAFETY: `DeflateCompressLevelSliceInto` initializes every appended byte and leaves `out.Len() <= out.Cap()`.
 	unsafe DeflateCompressLevelSliceInto(data, lvl, out)
 
 	let crc = Crc32RangeSlice(data, 0, data.Len())

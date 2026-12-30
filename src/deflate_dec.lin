@@ -324,6 +324,7 @@ def BitReader {
 			let srcPtr = unsafe srcData.AsPtr()
 			let litPtr = unsafe litSlice.AsPtr()
 			let distPtr = unsafe distSlice.AsPtr()
+			// SAFETY: `out` is pinned by `fixed` with `cap >= 1` (and temporary len >= 1), so `AsPtr()` is non-null.
 			var dst = unsafe out.AsPtr()
 			defer {
 				// SAFETY: `0 <= outLen <= cap` and bytes `0..outLen` are initialized before leaving `fixed (out)`.
