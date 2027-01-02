@@ -1,0 +1,225 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.io
+import std.testing
+
+struct GzSecMemReader {
+	data: List[U8]
+	pos: I64
+	chunk: I64
+}
+
+def GzSecMemReader: io.Reader {
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max <= 0 {
+			return .Ok(0)
+		}
+		let rem = self.data.Len() - self.pos
+		if rem <= 0 {
+			return .Ok(0)
+		}
+		var take = max
+		if self.chunk < take {
+			take = self.chunk
+		}
+		if rem < take {
+			take = rem
+		}
+		buf.AppendSlice(self.data.AsSlice()[self.pos..self.pos + take])
+		self.pos += take
+		.Ok(take)
+	}
+}
+
+fun MakeZeroPayload(n: I64) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+fun MakeStructuredSample() -> List[U8] {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < 32 {
+		sb.Append("entry_")
+		sb.Append(i.ToString())
+		sb.Append(": gzip fail-closed security & corruption test payload!\n")
+		i += 1
+	}
+	StringToBytes(sb.Build())
+}
+
+@Test
+fun TestDecompressionBombBudgetCaps(t: ^testing.Test) {
+	// 1 MiB of zeros compresses to ~1 KiB (>500:1 bomb ratio).
+	let bombPlain = MakeZeroPayload(1_048_576)
+	let gzBomb = GzipCompressLevel(bombPlain, 9)
+	let zlBomb = ZlibCompressLevel(bombPlain, 9)
+	let dfBomb = DeflateCompressLevel(bombPlain, 9)
+	t.Assert(gzBomb.Len() < 2048, "expected >500x compression ratio for bomb fixture")
+
+	let cap: I64 = 4096
+	match GzipDecompressWithLimit(gzBomb, cap) {
+		.Ok(_) => t.Fail("GzipDecompressWithLimit must reject bomb")
+		.Err(e) => t.Equal(e.kind, GzipErrorKind.LimitExceeded, "gzip bomb must fail with LimitExceeded")
+	}
+	match GzipDecompressWithMetaWithLimit(gzBomb, cap) {
+		.Ok(_) => t.Fail("GzipDecompressWithMetaWithLimit must reject bomb")
+		.Err(e) => t.Equal(e.kind, GzipErrorKind.LimitExceeded, "gzip meta bomb must fail with LimitExceeded")
+	}
+	match GzipDecompressStringWithLimit(gzBomb, cap) {
+		.Ok(_) => t.Fail("GzipDecompressStringWithLimit must reject bomb")
+		.Err(e) => t.Equal(e.kind, GzipErrorKind.LimitExceeded, "gzip string bomb must fail with LimitExceeded")
+	}
+	match DecompressSliceBounded(gzBomb.AsSlice(), cap) {
+		.Ok(_) => t.Fail("DecompressSliceBounded must reject bomb")
+		.Err(e) => t.Equal(e.kind, GzipErrorKind.LimitExceeded, "slice bomb must fail with LimitExceeded")
+	}
+	match ZlibDecompressWithLimit(zlBomb, cap) {
+		.Ok(_) => t.Fail("ZlibDecompressWithLimit must reject bomb")
+		.Err(e) => t.Equal(e.kind, GzipErrorKind.LimitExceeded, "zlib bomb must fail with LimitExceeded")
+	}
+	match DeflateDecompressWithLimit(dfBomb, cap) {
+		.Ok(_) => t.Fail("DeflateDecompressWithLimit must reject bomb")
+		.Err(e) => t.Equal(e.kind, GzipErrorKind.LimitExceeded, "deflate bomb must fail with LimitExceeded")
+	}
+
+	// Streaming GzipReader must also fail closed when output exceeds configured budget.
+	var reader = match GzipReader[GzSecMemReader].New(GzSecMemReader{ data: gzBomb; pos: 0; chunk: 512 }, cap) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("unexpected GzipReader.New error: " + e.ToString())
+			return
+		}
+	}
+	let sink: List[U8] = []
+	match reader.Read(sink, 1024) {
+		.Ok(_) => t.Fail("GzipReader must reject bomb exceeding maxOutput")
+		.Err(_) => t.Assert(!reader.TrailerOk(), "rejected bomb must not mark trailerOk")
+	}
+}
+
+@Test
+fun TestMultiMemberCumulativeBudgetCap(t: ^testing.Test) {
+	let chunk = MakeZeroPayload(3000)
+	let m1 = GzipCompressLevel(chunk, 6)
+	let m2 = GzipCompressLevel(chunk, 6)
+	let combined: List[U8] = List[U8].WithCapacity(m1.Len() + m2.Len())
+	combined.AppendSlice(m1.AsSlice())
+	combined.AppendSlice(m2.AsSlice())
+
+	// Exact 6000-byte cap succeeds.
+	match GzipDecompressWithLimit(combined, 6000) {
+		.Ok(out) => t.Equal(out.Len(), 6000, "exact multi-member cap should succeed")
+		.Err(e) => t.Fail("exact multi-member cap failed: " + e.ToString())
+	}
+	// 5999-byte cap must fail closed with LimitExceeded.
+	match GzipDecompressWithLimit(combined, 5999) {
+		.Ok(_) => t.Fail("multi-member exceeding cap by 1 byte must fail")
+		.Err(e) => t.Equal(e.kind, GzipErrorKind.LimitExceeded, "multi-member overflow must return LimitExceeded")
+	}
+}
+
+@Test
+fun TestExhaustiveTruncationFailsClosed(t: ^testing.Test) {
+	let plain = MakeStructuredSample()
+	let gz = GzipCompressWithMetaLevel(
+		plain,
+		GzipMetadata{
+			mtime: 1700000000u32
+			filename: "sample.txt"
+			comment: "check"
+			os: 3u8
+		},
+		6,
+	)
+	let zl = ZlibCompressLevel(plain, 6)
+	let df = DeflateCompressLevel(plain, 6)
+
+	var n: I64 = 0
+	for n < gz.Len() {
+		let cut: List[U8] = List[U8].WithCapacity(n)
+		cut.AppendSlice(gz.AsSlice()[0..n])
+		match GzipDecompressWithLimit(cut, 65536) {
+			.Ok(_) => t.Fail("truncated gzip prefix len=${n} must fail")
+			.Err(_) => {}
+		}
+		n += 1
+	}
+
+	n = 0
+	for n < zl.Len() {
+		let cut: List[U8] = List[U8].WithCapacity(n)
+		cut.AppendSlice(zl.AsSlice()[0..n])
+		match ZlibDecompressWithLimit(cut, 65536) {
+			.Ok(_) => t.Fail("truncated zlib prefix len=${n} must fail")
+			.Err(_) => {}
+		}
+		n += 1
+	}
+
+	// Raw deflate streams truncated before final EOB fail closed (never panic or match full plaintext).
+	var dfErrors: I64 = 0
+	n = 0
+	for n < df.Len() {
+		let cut: List[U8] = List[U8].WithCapacity(n)
+		cut.AppendSlice(df.AsSlice()[0..n])
+		match DeflateDecompressWithLimit(cut, 65536) {
+			.Ok(out) => t.Assert(!EqualBytes(out, plain), "truncated deflate must not equal full plaintext")
+			.Err(_) => {
+				dfErrors += 1
+			}
+		}
+		n += 1
+	}
+	t.Assert(dfErrors > df.Len() / 2, "expected truncated deflate prefixes to fail closed")
+}
+
+@Test
+fun TestBitFlipCorruptionFailsClosed(t: ^testing.Test) {
+	let plain = MakeStructuredSample()
+	let gz = GzipCompressLevel(plain, 6)
+	let zl = ZlibCompressLevel(plain, 6)
+
+	// Flipping any byte in gzip (header magic/method/reserved flag, deflate payload, or CRC32/ISIZE trailer) must fail closed
+	// except advisory non-checked header fields (mtime bytes 4..7, xfl byte 8, os byte 9).
+	var i: I64 = 0
+	for i < gz.Len() {
+		let mutated: List[U8] = List[U8].WithCapacity(gz.Len())
+		mutated.AppendSlice(gz.AsSlice())
+		let mask: U8 = if i == 3 { 0x80u8 } else { 0x01u8 }
+		mutated[i] = mutated[i] ^ mask
+		let isUncheckedMeta = i >= 4 && i <= 9
+		match GzipDecompressWithLimit(mutated, 65536) {
+			.Ok(out) => {
+				if !isUncheckedMeta {
+					t.Fail("bit-flip at gzip offset ${i} must fail closed")
+				} else {
+					t.Assert(
+						EqualBytes(out, plain),
+						"unchecked header metadata bit-flip must still decode exact payload",
+					)
+				}
+			}
+			.Err(_) => {}
+		}
+		i += 1
+	}
+
+	// Flipping any byte in zlib (CMF/FLG header, deflate payload, or Adler-32 trailer) must fail closed.
+	i = 0
+	for i < zl.Len() {
+		let mutated: List[U8] = List[U8].WithCapacity(zl.Len())
+		mutated.AppendSlice(zl.AsSlice())
+		mutated[i] = mutated[i] ^ 0x01u8
+		match ZlibDecompressWithLimit(mutated, 65536) {
+			.Ok(_) => t.Fail("bit-flip at zlib offset ${i} must fail closed")
+			.Err(_) => {}
+		}
+		i += 1
+	}
+}

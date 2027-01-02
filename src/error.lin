@@ -68,6 +68,7 @@ def GzipError: Eq, ToString {
 		self.kind == other.kind && self.message == other.message
 	}
 
+	@Cold
 	pub fun ToString(self) -> String {
 		self.kind.ToString() + ": " + self.message
 	}

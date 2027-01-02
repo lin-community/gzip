@@ -1,0 +1,157 @@
+//! Zero-allocation `@NoGC` fast-path RFC 1951 DEFLATE block decoder kernel.
+
+import core.simd
+
+struct DeflateFastResult {
+	bytePos: I64
+	bitBuf: U64
+	bitCount: I64
+	outLen: I64
+	status: I64 // 0 = paused (tail/grow), 1 = end-of-block, < 0 = stream error
+}
+
+const DEFLATE_FAST_PAUSED: I64 = 0
+const DEFLATE_FAST_EOB: I64 = 1
+const DEFLATE_FAST_ERR_BAD_LIT: I64 = -1
+const DEFLATE_FAST_ERR_RESERVED_LIT: I64 = -2
+const DEFLATE_FAST_ERR_EMPTY_DIST: I64 = -3
+const DEFLATE_FAST_ERR_BAD_DIST: I64 = -4
+const DEFLATE_FAST_ERR_RESERVED_DIST: I64 = -5
+const DEFLATE_FAST_ERR_BAD_OFFSET: I64 = -6
+
+// SAFETY: caller pins `src` (length `srcLen`), `litTbl` (length `litMask + 1`), `distTbl` (length `distMask + 1`),
+// and `dst` (capacity >= `fastOutLimit + 274`); loop conditions keep `bytePos <= srcLen - 8` and `outLen < fastOutLimit`,
+// guaranteeing every 8-byte bitstream refill and up to 258-byte + 16-byte wild-copy stays in bounds.
+@NoGC
+@Unsafe
+fun DecodeBlockFastKernel(
+	src: *U8,
+	srcLen: I64,
+	bytePosIn: I64,
+	bitBufIn: U64,
+	bitCountIn: I64,
+	litTbl: *I64,
+	litMask: U64,
+	distTbl: *I64,
+	distMask: U64,
+	hasDist: Bool,
+	dst: *U8,
+	outLenIn: I64,
+	outStart: I64,
+	fastOutLimit: I64,
+) -> DeflateFastResult {
+	var bytePos = bytePosIn
+	var bitBuf = bitBufIn
+	var bitCount = bitCountIn
+	var outLen = outLenIn
+	let fastSrcLimit = srcLen - 8
+	var status = DEFLATE_FAST_PAUSED
+
+	for bytePos <= fastSrcLimit && outLen < fastOutLimit {
+		if bitCount < 48 {
+			let cleanMask = (1u64 << (bitCount as U64)) - 1u64
+			bitBuf = (bitBuf & cleanMask) | (ReadU64LEPtr(src + bytePos) << (bitCount as U64))
+			bytePos += (63 - bitCount) >> 3
+			bitCount = bitCount | 56
+		}
+
+		let entry = litTbl[(bitBuf & litMask) as I64]
+		if entry < 0 {
+			status = DEFLATE_FAST_ERR_BAD_LIT
+			break
+		}
+		let codeLen = entry & 31
+		bitBuf = bitBuf >> (codeLen as U64)
+		bitCount -= codeLen
+		let sym = entry >> 5
+
+		if sym < 256 {
+			dst[outLen] = sym as U8
+			outLen += 1
+			continue
+		}
+		if sym == 256 {
+			status = DEFLATE_FAST_EOB
+			break
+		}
+		if sym > 285 {
+			status = DEFLATE_FAST_ERR_RESERVED_LIT
+			break
+		}
+
+		let lenIdx = sym - 257
+		let eb = LEN_EXTRA[lenIdx]
+		let extraVal = (bitBuf & ((1 as U64) << (eb as U64)) - 1u64) as I64
+		bitBuf = bitBuf >> (eb as U64)
+		bitCount -= eb
+		let length = LEN_BASE[lenIdx] + extraVal
+
+		if !hasDist {
+			status = DEFLATE_FAST_ERR_EMPTY_DIST
+			break
+		}
+		let dEntry = distTbl[(bitBuf & distMask) as I64]
+		if dEntry < 0 {
+			status = DEFLATE_FAST_ERR_BAD_DIST
+			break
+		}
+		let dLen = dEntry & 31
+		bitBuf = bitBuf >> (dLen as U64)
+		bitCount -= dLen
+		let dSym = dEntry >> 5
+		if dSym > 29 {
+			status = DEFLATE_FAST_ERR_RESERVED_DIST
+			break
+		}
+		let deb = DIST_EXTRA[dSym]
+		let dExtra = (bitBuf & ((1 as U64) << (deb as U64)) - 1u64) as I64
+		bitBuf = bitBuf >> (deb as U64)
+		bitCount -= deb
+		let dist = DIST_BASE[dSym] + dExtra
+		if dist <= 0 || dist > outLen - outStart {
+			status = DEFLATE_FAST_ERR_BAD_OFFSET
+			break
+		}
+
+		let srcIdx = outLen - dist
+		// SAFETY: outLen < fastOutLimit <= cap - 274 and length <= 258, so outLen + length + 16 <= cap.
+		if dist >= 16 {
+			var c: I64 = 0
+			for c < length {
+				simd.U8x16.Load(dst + srcIdx + c).Store(dst + outLen + c)
+				c += 16
+			}
+		} else if dist >= 8 {
+			var c: I64 = 0
+			for c < length {
+				WriteU64Ptr(dst + outLen + c, ReadU64LEPtr(dst + srcIdx + c))
+				c += 8
+			}
+		} else if dist == 1 {
+			let v = simd.U8x16.Splat(dst[srcIdx])
+			var c: I64 = 0
+			for c < length {
+				v.Store(dst + outLen + c)
+				c += 16
+			}
+		} else {
+			var c: I64 = 0
+			for c < length {
+				dst[outLen + c] = dst[srcIdx + c]
+				c += 1
+			}
+		}
+		outLen += length
+	}
+
+	if bitCount < 64 {
+		bitBuf = bitBuf & ((1 as U64) << (bitCount as U64)) - 1u64
+	}
+	DeflateFastResult{
+		bytePos: bytePos
+		bitBuf: bitBuf
+		bitCount: bitCount
+		outLen: outLen
+		status: status
+	}
+}

@@ -339,34 +339,39 @@ fun EncodeCodeLengthRleInto(combined: Slice[I64], tokens: List[RleToken]) {
 }
 
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .Wasm32) {
+	// SAFETY: caller guarantees `p` covers at least 4 readable bytes on a little-endian target.
 	@NoGC
 	@Unsafe
 	@Inline
 	fun ReadU32LEPtr(p: *U8) -> U32 {
-		(p as *U32)[0]
+		mem.ReadUnaligned[U32](p as *U32)
 	}
 
+	// SAFETY: caller guarantees `p` covers at least 8 readable bytes on a little-endian target.
 	@NoGC
 	@Unsafe
 	@Inline
 	fun ReadU64LEPtr(p: *U8) -> U64 {
-		(p as *U64)[0]
+		mem.ReadUnaligned[U64](p as *U64)
 	}
 
+	// SAFETY: caller guarantees `p` covers at least 4 writable bytes on a little-endian target.
 	@NoGC
 	@Unsafe
 	@Inline
 	fun WriteU32LEPtr(p: *U8, v: U32) {
-		(p as *U32)[0] = v
+		mem.WriteUnaligned[U32](p as *U32, v)
 	}
 
+	// SAFETY: caller guarantees `p` covers at least 8 writable bytes on a little-endian target.
 	@NoGC
 	@Unsafe
 	@Inline
 	fun WriteU64Ptr(p: *U8, v: U64) {
-		(p as *U64)[0] = v
+		mem.WriteUnaligned[U64](p as *U64, v)
 	}
 
+	// SAFETY: caller guarantees `data` covers `pos..pos+3`.
 	@NoGC
 	@Unsafe
 	@Inline
@@ -377,6 +382,7 @@ fun EncodeCodeLengthRleInto(combined: Slice[I64], tokens: List[RleToken]) {
 		((((b0 << 10) ^ (b1 << 5) ^ b2) * 506832829) >> 17) & hashMask
 	}
 
+	// SAFETY: caller guarantees `data[cand..cand+maxLen]` and `data[pos..pos+maxLen]` are valid readable memory.
 	@NoGC
 	@Unsafe
 	@Inline
@@ -398,6 +404,7 @@ fun EncodeCodeLengthRleInto(combined: Slice[I64], tokens: List[RleToken]) {
 }
 
 @When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64 && BuildTarget.ARCH != .Wasm32) {
+	// SAFETY: caller guarantees `p` covers at least 4 readable bytes.
 	@NoGC
 	@Unsafe
 	@Inline
@@ -405,6 +412,7 @@ fun EncodeCodeLengthRleInto(combined: Slice[I64], tokens: List[RleToken]) {
 		(p[0] as U32) | ((p[1] as U32) << 8u32) | ((p[2] as U32) << 16u32) | ((p[3] as U32) << 24u32)
 	}
 
+	// SAFETY: caller guarantees `p` covers at least 8 readable bytes.
 	@NoGC
 	@Unsafe
 	@Inline
@@ -414,6 +422,7 @@ fun EncodeCodeLengthRleInto(combined: Slice[I64], tokens: List[RleToken]) {
 		lo | (hi << 32u64)
 	}
 
+	// SAFETY: caller guarantees `p` covers at least 4 writable bytes.
 	@NoGC
 	@Unsafe
 	@Inline
@@ -424,6 +433,7 @@ fun EncodeCodeLengthRleInto(combined: Slice[I64], tokens: List[RleToken]) {
 		p[3] = ((v >> 24u32) & 0xFFu32) as U8
 	}
 
+	// SAFETY: caller guarantees `p` covers at least 8 writable bytes.
 	@NoGC
 	@Unsafe
 	@Inline
@@ -431,6 +441,7 @@ fun EncodeCodeLengthRleInto(combined: Slice[I64], tokens: List[RleToken]) {
 		mem.WriteUnaligned[U64](p as *U64, v)
 	}
 
+	// SAFETY: caller guarantees `data` covers `pos..pos+3`.
 	@NoGC
 	@Unsafe
 	@Inline
@@ -441,6 +452,7 @@ fun EncodeCodeLengthRleInto(combined: Slice[I64], tokens: List[RleToken]) {
 		((((b0 << 10) ^ (b1 << 5) ^ b2) * 506832829) >> 17) & hashMask
 	}
 
+	// SAFETY: caller guarantees `data[cand..cand+maxLen]` and `data[pos..pos+maxLen]` are valid readable memory.
 	@NoGC
 	@Unsafe
 	@Inline
@@ -450,6 +462,7 @@ fun EncodeCodeLengthRleInto(combined: Slice[I64], tokens: List[RleToken]) {
 			// SAFETY: caller guarantees `data[cand..cand+maxLen]` and `data[pos..pos+maxLen]` are in-bounds;
 			// loop guard `matchLen + 16 <= maxLen` ensures both 16-byte SIMD loads are valid.
 			let va = unsafe simd.U8x16.Load(data + cand + matchLen)
+			// SAFETY: same bounds invariant as `va` above for `pos + matchLen .. pos + matchLen + 16`.
 			let vb = unsafe simd.U8x16.Load(data + pos + matchLen)
 			let eq = va.EqMask(vb)
 			if eq != 0xFFFFu32 {
@@ -464,6 +477,7 @@ fun EncodeCodeLengthRleInto(combined: Slice[I64], tokens: List[RleToken]) {
 	}
 }
 
+// SAFETY: caller guarantees `data` covers `pos..pos+4`.
 @NoGC
 @Unsafe
 @Inline
@@ -472,6 +486,7 @@ fun Hash4(data: *U8, pos: I64, hashMask: I64) -> I64 {
 	(((v * 2654435761u32) >> 17u32) as I64) & hashMask
 }
 
+// SAFETY: caller pins `head` (length `hashSize`) and `prev` (length `prevSize`); loops stay strictly in bounds.
 @NoGC
 @Unsafe
 fun SlideHashTablesU16(head: *U16, hashSize: I64, prev: *U16, prevSize: I64, delta: U16) {
@@ -489,6 +504,8 @@ fun SlideHashTablesU16(head: *U16, hashSize: I64, prev: *U16, prevSize: I64, del
 	}
 }
 
+// SAFETY: caller pins `data` (covering `0..blockEnd`) and `prev` (length `prevMask + 1`), with `basePos + minRel >= 0`;
+// all candidate offsets and masked hash-chain lookups stay strictly within bounds.
 @NoGC
 @Unsafe
 fun FindBestMatchU16(

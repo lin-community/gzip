@@ -46,6 +46,8 @@ fun WriteStoredBlocksSliceInto(data: Slice[U8], out: List[U8]) {
 	}
 }
 
+// SAFETY: caller pins `tokPtr` (length `tokLen`), `litRev`/`litLens` (length >= 286), `distRev`/`distLens` (length >= 30),
+// and `outPtr` with capacity >= `outPosIn + tokLen * 6 + 16`; every 4-byte unaligned write stays within that bound.
 @NoGC
 @Unsafe
 fun EmitTokensRawKernel(
@@ -126,6 +128,8 @@ fun EmitTokensRawKernel(
 	.(outPos, bitBuf, bitCount)
 }
 
+// SAFETY: caller guarantees `litRev`/`litLens` cover 0..=285 and `distRev`/`distLens` cover 0..=29;
+// reserves worst-case `tokLen * 6 + 16` bytes in `writer.out` before pinning and restores exact length after.
 @Unsafe
 fun EmitTokensIntoWriter(
 	var writer: BitWriter,
@@ -165,6 +169,8 @@ fun EmitTokensIntoWriter(
 	unsafe writer.out.SetLen(finalPos)
 }
 
+// SAFETY: pins `data`, hash tables, and `out` strictly within each `fixed` scope; every pointer read/write
+// is bounded by `data.Len()`, `HASH_SIZE`/`WINDOW_SIZE`, and pre-reserved output capacity.
 @Unsafe
 fun DeflateCompressLevelSliceInto(data: Slice[U8], level: I64, out: List[U8]) {
 	var lvl = level
@@ -573,6 +579,7 @@ fun DeflateCompressLevelSliceInto(data: Slice[U8], level: I64, out: List[U8]) {
 	writer.FlushToByte()
 }
 
+// SAFETY: delegates to `DeflateCompressLevelSliceInto` with `data.AsSlice()` valid for the call duration.
 @Unsafe
 fun DeflateCompressLevelInto(data: List[U8], level: I64, out: List[U8]) {
 	DeflateCompressLevelSliceInto(data.AsSlice(), level, out)
