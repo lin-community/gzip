@@ -1,0 +1,507 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.io
+import std.testing
+
+struct SecSliceReader {
+	data: List[U8]
+	pos: I64
+	step: I64
+}
+
+def SecSliceReader: io.Reader {
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max <= 0 {
+			return .Ok(0)
+		}
+		let rem = self.data.Len() - self.pos
+		if rem <= 0 {
+			return .Ok(0)
+		}
+		var take = max
+		if self.step < take {
+			take = self.step
+		}
+		if rem < take {
+			take = rem
+		}
+		buf.AppendSlice(self.data.AsSlice()[self.pos..self.pos + take])
+		self.pos += take
+		.Ok(take)
+	}
+}
+
+fun SecPrngBytes(n: I64, seedIn: U64) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(n)
+	var s = seedIn
+	var i: I64 = 0
+	for i < n {
+		s = s * 6364136223846793005u64 + 1442695040888963407u64
+		out.Push(((s >> 33u64) & 0xFFu64) as U8)
+		i += 1
+	}
+	out
+}
+
+fun SecRepeatPattern(pat: List[U8], totalLen: I64) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(totalLen)
+	let pn = pat.Len()
+	var i: I64 = 0
+	for i < totalLen {
+		out.Push(pat[i % pn])
+		i += 1
+	}
+	out
+}
+
+fun SecCloneBytes(src: List[U8]) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(src.Len())
+	out.AppendSlice(src.AsSlice())
+	out
+}
+
+fun SecAssertErrKind(t: ^testing.Test, res: List[U8] ! GzipError, expected: GzipErrorKind, label: String) {
+	match res {
+		.Ok(_) => t.Fail(label + ": expected Err(" + expected.ToString() + "), got Ok")
+		.Err(e) => t.Equal(e.kind, expected, label + " error kind mismatch (got: " + e.ToString() + ")")
+	}
+}
+
+@Test
+fun TestTruncatedStreamsAllFormats(t: ^testing.Test) {
+	// Gzip header with FEXTRA + FNAME + FCOMMENT + FHCRC.
+	let plain = StringToBytes("truncated stream check payload 0123456789abcdef")
+	let gzPlain = GzipCompress(plain)
+	// Build a full-featured header manually: ID1, ID2, CM=8, FLG=FEXTRA|FNAME|FCOMMENT|FHCRC (0x1E).
+	let hdr: List[U8] = [
+		0x1Fu8, 0x8Bu8, 0x08u8, 0x1Eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x02u8,
+		0x00u8, 0xAAu8, 0xBBu8, 0x61u8, 0x00u8, 0x63u8, 0x00u8,
+	]
+	let hcrc = Crc32(hdr) & 0xFFFFu32
+	hdr.Push((hcrc & 0xFFu32) as U8)
+	hdr.Push(((hcrc >> 8u32) & 0xFFu32) as U8)
+	let fullGz: List[U8] = List[U8].WithCapacity(hdr.Len() + gzPlain.Len())
+	fullGz.AppendSlice(hdr.AsSlice())
+	fullGz.AppendSlice(gzPlain.AsSlice()[10..gzPlain.Len()])
+
+	// Full stream must decode cleanly first.
+	match GzipDecompressWithMeta(fullGz) {
+		.Ok(res) => {
+			t.Assert(EqualBytes(res.0, plain), "full optional-flag gzip must roundtrip")
+			t.Equal(res.1.filename, "a", "FNAME mismatch")
+			t.Equal(res.1.comment, "c", "FCOMMENT mismatch")
+		}
+		.Err(e) => t.Fail("valid full-flag gzip failed: " + e.ToString())
+	}
+
+	// Truncating anywhere in header, deflate body, or 8-byte trailer must fail closed.
+	var cut: I64 = 0
+	for cut < fullGz.Len() {
+		let sub: List[U8] = List[U8].WithCapacity(cut)
+		sub.AppendSlice(fullGz.AsSlice()[0..cut])
+		match GzipDecompress(sub) {
+			.Ok(_) => t.Fail("truncated full-flag gzip at len=${cut} must fail")
+			.Err(_) => {}
+		}
+		cut += 1
+	}
+
+	// Truncated zlib streams (0..len-1) including 1-byte header and 1..3-byte Adler32 trailer.
+	let zl = ZlibCompressLevel(plain, 9)
+	cut = 0
+	for cut < zl.Len() {
+		let sub: List[U8] = List[U8].WithCapacity(cut)
+		sub.AppendSlice(zl.AsSlice()[0..cut])
+		match ZlibDecompress(sub) {
+			.Ok(_) => t.Fail("truncated zlib at len=${cut} must fail")
+			.Err(_) => {}
+		}
+		cut += 1
+	}
+
+	// Truncated stored raw-deflate block: BFINAL=1, BTYPE=00 (0x01), LEN=8, NLEN=~8, only 4 payload bytes.
+	let truncStored: List[U8] = [
+		0x01u8, 0x08u8, 0x00u8, 0xF7u8, 0xFFu8, 0x41u8, 0x42u8, 0x43u8, 0x44u8,
+	]
+	SecAssertErrKind(t, DeflateDecompress(truncStored), GzipErrorKind.Truncated, "truncated stored deflate payload")
+
+	// Empty raw-deflate bitstream.
+	let empty: List[U8] = []
+	SecAssertErrKind(t, DeflateDecompress(empty), GzipErrorKind.Truncated, "empty deflate bitstream")
+	SecAssertErrKind(t, GzipDecompress(empty), GzipErrorKind.Truncated, "empty gzip stream")
+	SecAssertErrKind(t, ZlibDecompress(empty), GzipErrorKind.Truncated, "empty zlib stream")
+}
+
+@Test
+fun TestCorruptedTrailersAndHeaders(t: ^testing.Test) {
+	let plain = StringToBytes("trailer & header integrity verification payload")
+	let gz = GzipCompress(plain)
+	let zl = ZlibCompress(plain)
+
+	// Corrupt CRC32 byte in gzip trailer (offset len - 8).
+	let badCrc = SecCloneBytes(gz)
+	badCrc[badCrc.Len() - 8] = badCrc[badCrc.Len() - 8] ^ 0xFFu8
+	SecAssertErrKind(t, GzipDecompress(badCrc), GzipErrorKind.InvalidChecksum, "gzip bad CRC32")
+
+	// Corrupt ISIZE byte in gzip trailer (offset len - 4).
+	let badIsize = SecCloneBytes(gz)
+	badIsize[badIsize.Len() - 4] = badIsize[badIsize.Len() - 4] ^ 0x01u8
+	SecAssertErrKind(t, GzipDecompress(badIsize), GzipErrorKind.InvalidChecksum, "gzip bad ISIZE")
+
+	// Invalid gzip magic, CM != 8, reserved FLG bit set.
+	let badMagic = SecCloneBytes(gz)
+	badMagic[0] = 0x1Eu8
+	SecAssertErrKind(t, GzipDecompress(badMagic), GzipErrorKind.InvalidHeader, "gzip bad magic")
+
+	let badCm = SecCloneBytes(gz)
+	badCm[2] = 0x09u8
+	SecAssertErrKind(t, GzipDecompress(badCm), GzipErrorKind.InvalidHeader, "gzip bad CM")
+
+	let badFlg = SecCloneBytes(gz)
+	badFlg[3] = 0x20u8
+	SecAssertErrKind(t, GzipDecompress(badFlg), GzipErrorKind.InvalidHeader, "gzip reserved FLG")
+
+	// Corrupt FHCRC (2-byte header CRC16).
+	let badHcrc: List[U8] = [
+		0x1Fu8, 0x8Bu8, 0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0xDEu8,
+		0xADu8,
+	]
+	badHcrc.AppendSlice(gz.AsSlice()[10..gz.Len()])
+	SecAssertErrKind(t, GzipDecompress(badHcrc), GzipErrorKind.InvalidChecksum, "gzip bad FHCRC")
+
+	// Corrupt zlib Adler-32 trailer.
+	let badAdler = SecCloneBytes(zl)
+	badAdler[badAdler.Len() - 1] = badAdler[badAdler.Len() - 1] ^ 0x80u8
+	SecAssertErrKind(t, ZlibDecompress(badAdler), GzipErrorKind.InvalidChecksum, "zlib bad Adler-32")
+
+	// Trailing garbage bytes after valid zlib stream.
+	let trailingZl = SecCloneBytes(zl)
+	trailingZl.Push(0x00u8)
+	SecAssertErrKind(t, ZlibDecompress(trailingZl), GzipErrorKind.InvalidStream, "zlib trailing garbage")
+
+	// Invalid zlib headers: CMF/FLG mod-31 mismatch, CM != 8 (0x7918 % 31 == 0),
+	// CINFO > 7 (0x881C % 31 == 0), FDICT=1 (0x78BB % 31 == 0).
+	let badMod31 = SecCloneBytes(zl)
+	badMod31[1] = badMod31[1] ^ 0x01u8
+	SecAssertErrKind(t, ZlibDecompress(badMod31), GzipErrorKind.InvalidChecksum, "zlib CMF/FLG mod-31")
+
+	let badZlCm = SecCloneBytes(zl)
+	badZlCm[0] = 0x79u8
+	badZlCm[1] = 0x18u8
+	SecAssertErrKind(t, ZlibDecompress(badZlCm), GzipErrorKind.InvalidHeader, "zlib bad CM")
+
+	let badZlCinfo = SecCloneBytes(zl)
+	badZlCinfo[0] = 0x88u8
+	badZlCinfo[1] = 0x1Cu8
+	SecAssertErrKind(t, ZlibDecompress(badZlCinfo), GzipErrorKind.InvalidHeader, "zlib CINFO > 7")
+
+	let badZlDict = SecCloneBytes(zl)
+	badZlDict[0] = 0x78u8
+	badZlDict[1] = 0xBBu8
+	SecAssertErrKind(t, ZlibDecompress(badZlDict), GzipErrorKind.InvalidHeader, "zlib FDICT=1")
+}
+
+@Test
+fun TestMalformedDeflateBlocksAndHuffman(t: ^testing.Test) {
+	// 1. Reserved block type BTYPE=11 (BFINAL=1, BTYPE=3 -> bits 0b111 = 0x07).
+	let btype3: List[U8] = [0x07u8, 0x00u8]
+	SecAssertErrKind(t, DeflateDecompress(btype3), GzipErrorKind.InvalidStream, "reserved BTYPE=11")
+
+	// 2. Stored block LEN/NLEN mismatch.
+	let badStored: List[U8] = [0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x41u8, 0x42u8, 0x43u8]
+	SecAssertErrKind(t, DeflateDecompress(badStored), GzipErrorKind.InvalidStream, "stored LEN/NLEN mismatch")
+
+	// 3. Dynamic Huffman with HLIT > 286 (HLIT raw = 30 -> 287).
+	// Bits LSB-first: BFINAL=1 (1b), BTYPE=2 (2b: 0,1) -> 0b101 = 5; HLIT=30 (5b: 11110) -> byte0 = (30 << 3) | 5 = 0xF5.
+	let badHlit: List[U8] = [0xF5u8, 0x00u8, 0x00u8, 0x00u8]
+	SecAssertErrKind(t, DeflateDecompress(badHlit), GzipErrorKind.InvalidStream, "dynamic HLIT > 286")
+
+	// 4. Dynamic Huffman with HDIST > 30 (HLIT raw = 0 -> 257, HDIST raw = 30 -> 31).
+	// byte0 = (0 << 3) | 5 = 0x05; byte1 low 5 bits = 30 = 0x1E.
+	let badHdist: List[U8] = [0x05u8, 0x1Eu8, 0x00u8, 0x00u8]
+	SecAssertErrKind(t, DeflateDecompress(badHdist), GzipErrorKind.InvalidStream, "dynamic HDIST > 30")
+
+	// 5. Dynamic Huffman with oversubscribed code-length tree (all 19 CL lengths = 1).
+	// HLIT=0, HDIST=0, HCLEN=15 (19 codes).
+	// byte0 = 0x05, byte1 = (15 << 5) | 0 = 0xE0? Wait: HCLEN is 4 bits after 5-bit HDIST:
+	// bits: [0..2]=101 (5), [3..7]=00000 (HLIT=0), [8..12]=00000 (HDIST=0), [13..16]=1111 (HCLEN=15).
+	// byte0 = 0x05, byte1 = 0xE0 (bits 13,14,15 = 111), bit 16 = 1, then 19*3 bits of 001 (len=1).
+	let overCl: List[U8] = [
+		0x05u8, 0xE0u8, 0x25u8, 0x92u8, 0x49u8, 0x24u8, 0x92u8, 0x49u8, 0x24u8, 0x92u8,
+	]
+	SecAssertErrKind(t, DeflateDecompress(overCl), GzipErrorKind.InvalidStream, "oversubscribed CL Huffman tree")
+
+	// 6. Fixed Huffman block with out-of-range back-reference distance at output position 0:
+	// BFINAL=1, BTYPE=01 -> 3 bits: 011 (0x03).
+	// Sym 257 (len=3) in fixed Huffman is 7-bit code 0000001 -> reversed LSB-first: 1000000 (0x40).
+	// Dist sym 0 (dist=1) is 5-bit code 00000 -> reversed: 00000.
+	// Total 15 bits: 0b00000_1000000_011 = 0x0203 -> [0x03, 0x02, 0x00].
+	let badDist: List[U8] = [0x03u8, 0x02u8, 0x00u8]
+	SecAssertErrKind(t, DeflateDecompress(badDist), GzipErrorKind.InvalidStream, "distance exceeds output length")
+
+	// 7. Fixed Huffman reserved distance symbol 30 (5-bit code 11110 -> reversed LSB-first 01111 = 0x0F):
+	// First emit literal 'A' (65 -> 8-bit fixed code 0x30+65 = 0x71 = 0b01110001, rev = 0b10001110 = 0x8E),
+	// then sym 257 (rev 0b1000000 = 0x40, 7b), then dist sym 30 (rev 0b01111, 5b).
+	// Bits: [0..2]=011 (3b), [3..10]=10001110 (8b), [11..17]=1000000 (7b), [18..22]=01111 (5b).
+	// val = 0x3 | (0x8E << 3) | (0x40 << 11) | (0x0F << 18) = 0x003E0473.
+	let reservedDist: List[U8] = [0x73u8, 0x04u8, 0x3Eu8, 0x00u8]
+	SecAssertErrKind(t, DeflateDecompress(reservedDist), GzipErrorKind.InvalidStream, "reserved distance symbol 30")
+
+	// 8. Fixed Huffman reserved literal/length symbol 286 (8-bit code 0b11000110 -> rev 0b01100011 = 0x63):
+	// val = 0x3 | (0x63 << 3) = 0x031B.
+	let reservedLit: List[U8] = [0x1Bu8, 0x03u8, 0x00u8]
+	SecAssertErrKind(t, DeflateDecompress(reservedLit), GzipErrorKind.InvalidStream, "reserved lit/len symbol 286")
+}
+
+@Test
+fun TestDecompressionBombAndBoundedLimits(t: ^testing.Test) {
+	// 2 MiB zero bomb compresses to ~2.1 KiB (>900:1 ratio).
+	let zeroPat: List[U8] = [0u8]
+	let bombPlain = SecRepeatPattern(zeroPat, 2_097_152)
+	let gzBomb = GzipCompressLevel(bombPlain, 9)
+	let zlBomb = ZlibCompressLevel(bombPlain, 9)
+	let dfBomb = DeflateCompressLevel(bombPlain, 9)
+	t.Assert(gzBomb.Len() < 4096, "expected high compression ratio for 2 MiB bomb")
+
+	let cap: I64 = 8192
+	SecAssertErrKind(t, DecompressBounded(gzBomb, cap), GzipErrorKind.LimitExceeded, "DecompressBounded bomb")
+	SecAssertErrKind(t, GzipDecompressBounded(gzBomb, cap), GzipErrorKind.LimitExceeded, "GzipDecompressBounded bomb")
+	SecAssertErrKind(t, GzipDecompressChecked(gzBomb, cap), GzipErrorKind.LimitExceeded, "GzipDecompressChecked bomb")
+	SecAssertErrKind(t, DecompressSliceBounded(gzBomb.AsSlice(), cap), GzipErrorKind.LimitExceeded, "slice bomb")
+	SecAssertErrKind(t, ZlibDecompressBounded(zlBomb, cap), GzipErrorKind.LimitExceeded, "ZlibDecompressBounded bomb")
+	SecAssertErrKind(t, ZlibDecompressChecked(zlBomb, cap), GzipErrorKind.LimitExceeded, "ZlibDecompressChecked bomb")
+	SecAssertErrKind(
+		t,
+		DeflateDecompressBounded(dfBomb, cap),
+		GzipErrorKind.LimitExceeded,
+		"DeflateDecompressBounded bomb",
+	)
+	SecAssertErrKind(
+		t,
+		DeflateDecompressChecked(dfBomb, cap),
+		GzipErrorKind.LimitExceeded,
+		"DeflateDecompressChecked bomb",
+	)
+	match GzipDecompressWithMetaBounded(gzBomb, cap) {
+		.Ok(_) => t.Fail("GzipDecompressWithMetaBounded must reject bomb")
+		.Err(e) => t.Equal(e.kind, GzipErrorKind.LimitExceeded, "meta bounded bomb kind")
+	}
+	match GzipDecompressStringBounded(gzBomb, cap) {
+		.Ok(_) => t.Fail("GzipDecompressStringBounded must reject bomb")
+		.Err(e) => t.Equal(e.kind, GzipErrorKind.LimitExceeded, "string bounded bomb kind")
+	}
+
+	// Streaming GzipReader bomb enforcement + maxOutput > 512 MiB rejection.
+	match GzipReader[SecSliceReader].New(SecSliceReader{ data: gzBomb; pos: 0; step: 256 }, 600_000_000) {
+		.Ok(_) => t.Fail("GzipReader.New must reject maxOutput > 512 MiB")
+		.Err(e) => t.Equal(e.kind, GzipErrorKind.LimitExceeded, "GzipReader.New excessive cap kind")
+	}
+	var reader = match GzipReader[SecSliceReader].New(SecSliceReader{ data: gzBomb; pos: 0; step: 256 }, cap) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("unexpected GzipReader.New failure: " + e.ToString())
+			return
+		}
+	}
+	let sink: List[U8] = []
+	match reader.Read(sink, 512) {
+		.Ok(_) => t.Fail("GzipReader.Read must reject bomb")
+		.Err(_) => t.Assert(!reader.TrailerOk(), "rejected bomb must keep trailerOk false")
+	}
+
+	// Exact-limit, off-by-one, zero-limit, and negative-limit checks across stored (0) and compressed (6) levels.
+	let levels: List[I64] = [0, 1, 6, 9]
+	let sample = SecRepeatPattern(StringToBytes("ABCD1234"), 1024)
+	for lvl in levels {
+		let gz = GzipCompressLevel(sample, lvl)
+		let zl = ZlibCompressLevel(sample, lvl)
+		let df = DeflateCompressLevel(sample, lvl)
+		match GzipDecompressBounded(gz, 1024) {
+			.Ok(out) => t.Assert(EqualBytes(out, sample), "gzip exact limit lvl=${lvl}")
+			.Err(e) => t.Fail("gzip exact limit failed lvl=${lvl}: " + e.ToString())
+		}
+		SecAssertErrKind(t, GzipDecompressBounded(gz, 1023), GzipErrorKind.LimitExceeded, "gzip limit-1 lvl=${lvl}")
+		SecAssertErrKind(t, ZlibDecompressBounded(zl, 1023), GzipErrorKind.LimitExceeded, "zlib limit-1 lvl=${lvl}")
+		SecAssertErrKind(
+			t,
+			DeflateDecompressBounded(df, 1023),
+			GzipErrorKind.LimitExceeded,
+			"deflate limit-1 lvl=${lvl}",
+		)
+		SecAssertErrKind(t, GzipDecompressBounded(gz, -1), GzipErrorKind.LimitExceeded, "gzip negative limit")
+		SecAssertErrKind(t, ZlibDecompressBounded(zl, -1), GzipErrorKind.LimitExceeded, "zlib negative limit")
+		SecAssertErrKind(t, DeflateDecompressBounded(df, -1), GzipErrorKind.LimitExceeded, "deflate negative limit")
+	}
+
+	// Zero limit allows empty payload, rejects 1-byte payload.
+	let emptyGz = GzipCompress([])
+	match GzipDecompressBounded(emptyGz, 0) {
+		.Ok(out) => t.Equal(out.Len(), 0, "empty gzip with 0 limit")
+		.Err(e) => t.Fail("empty gzip with 0 limit failed: " + e.ToString())
+	}
+	let oneGz = GzipCompress([0x7Au8])
+	SecAssertErrKind(t, GzipDecompressBounded(oneGz, 0), GzipErrorKind.LimitExceeded, "1-byte gzip with 0 limit")
+}
+
+@Test
+fun TestBoundaryPayloadsAcrossLevels(t: ^testing.Test) {
+	let sizes: List[I64] = [0, 1, 2, 3, 15, 16, 17, 258, 4096, 32769, 65536]
+	let levels: List[I64] = [0, 1, 6, 9]
+
+	// Boundary sizes with PRNG incompressible data.
+	for sz in sizes {
+		let prng = SecPrngBytes(sz, sz as U64 * 0x9E3779B97F4A7C15u64 + 1u64)
+		for lvl in levels {
+			// Skip slowest combos only? All 11 * 4 are fast (<50ms total).
+			let gz = CompressSliceLevel(prng.AsSlice(), lvl)
+			match DecompressSlice(gz.AsSlice()) {
+				.Ok(out) => t.Assert(EqualBytes(out, prng), "gzip prng sz=${sz} lvl=${lvl}")
+				.Err(e) => t.Fail("gzip prng failed sz=${sz} lvl=${lvl}: " + e.ToString())
+			}
+			let zl = ZlibCompressLevel(prng, lvl)
+			match ZlibDecompress(zl) {
+				.Ok(out) => t.Assert(EqualBytes(out, prng), "zlib prng sz=${sz} lvl=${lvl}")
+				.Err(e) => t.Fail("zlib prng failed sz=${sz} lvl=${lvl}: " + e.ToString())
+			}
+			let df = DeflateCompressLevel(prng, lvl)
+			match DeflateDecompress(df) {
+				.Ok(out) => t.Assert(EqualBytes(out, prng), "deflate prng sz=${sz} lvl=${lvl}")
+				.Err(e) => t.Fail("deflate prng failed sz=${sz} lvl=${lvl}: " + e.ToString())
+			}
+		}
+	}
+
+	// Repetitive patterns exercising dist=1, dist=3, dist=8, dist=16 wild-copy branches in DecodeBlockFastKernel.
+	let pats: List[List[U8]] = [
+		[0x5Au8],
+		[0x11u8, 0x22u8, 0x33u8],
+		[0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+		[
+			0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+		],
+	]
+	for pat in pats {
+		let rep = SecRepeatPattern(pat, 40_000)
+		let gz = GzipCompressLevel(rep, 6)
+		match GzipDecompress(gz) {
+			.Ok(out) => t.Assert(EqualBytes(out, rep), "repetitive pat len=${pat.Len()} roundtrip")
+			.Err(e) => t.Fail("repetitive pat failed: " + e.ToString())
+		}
+	}
+
+	// Multi-member concatenated gzip stream mixing level 0, level 1, and level 9 with metadata.
+	let m1Plain: List[U8] = []
+	let m2Plain = SecRepeatPattern([0x42u8, 0x43u8, 0x44u8], 5000)
+	let m3Plain = SecPrngBytes(4097, 0xCAFEBABEu64)
+	let meta1 = GzipMetadata{
+		mtime: 1700000100u32
+		filename: "part1.bin"
+		comment: "multi-member"
+		os: 3u8
+	}
+	let g1 = GzipCompressWithMetaLevel(m1Plain, meta1, 0)
+	let g2 = GzipCompressLevel(m2Plain, 1)
+	let g3 = GzipCompressLevel(m3Plain, 9)
+	let joined: List[U8] = List[U8].WithCapacity(g1.Len() + g2.Len() + g3.Len())
+	joined.AppendSlice(g1.AsSlice())
+	joined.AppendSlice(g2.AsSlice())
+	joined.AppendSlice(g3.AsSlice())
+
+	let expected: List[U8] = List[U8].WithCapacity(m2Plain.Len() + m3Plain.Len())
+	expected.AppendSlice(m2Plain.AsSlice())
+	expected.AppendSlice(m3Plain.AsSlice())
+
+	match GzipDecompressWithMeta(joined) {
+		.Ok(res) => {
+			t.Assert(EqualBytes(res.0, expected), "3-member mixed-level gzip parity")
+			t.Equal(res.1.filename, "part1.bin", "first member filename")
+			t.Equal(res.1.comment, "multi-member", "first member comment")
+		}
+		.Err(e) => t.Fail("3-member mixed-level gzip failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestConcurrentMultiWorkerCodecParity(t: ^testing.Test) {
+	let workerCount: I64 = 6
+	let bombGz = GzipCompressLevel(SecRepeatPattern([0u8], 262_144), 9)
+	let tasks: List[Task[I64]] = []
+
+	var w: I64 = 0
+	for w < workerCount {
+		let wid = w
+		tasks.Push(spawn {
+			let levels: List[I64] = [0, 1, 6, 9]
+			var round: I64 = 0
+			for round < 8 {
+				let kind = (wid + round) % 4
+				let payload: List[U8] = if kind == 0 {
+					List[U8].WithCapacity(0)
+				} else if kind == 1 {
+					[(wid as U8) ^ (round as U8)]
+				} else if kind == 2 {
+					SecRepeatPattern([(wid * 17 + round & 0xFF) as U8, 0x3Cu8, 0x7Eu8], 2048 + round * 137)
+				} else {
+					SecPrngBytes(1500 + wid * 211 + round * 97, (wid + 1) as U64 * 1000003u64 + round as U64)
+				}
+				let lvl = levels[(wid + round) % levels.Len()]
+				let wantCrc = Crc32(payload)
+				let wantAdler = Adler32(payload)
+
+				let gz = GzipCompressLevel(payload, lvl)
+				match GzipDecompress(gz) {
+					.Ok(out) => {
+						if !EqualBytes(out, payload) || Crc32(out) != wantCrc {
+							return 1
+						}
+					}
+					.Err(_) => return 2
+				}
+
+				let zl = ZlibCompressLevel(payload, lvl)
+				match ZlibDecompress(zl) {
+					.Ok(out) => {
+						if !EqualBytes(out, payload) || Adler32(out) != wantAdler {
+							return 3
+						}
+					}
+					.Err(_) => return 4
+				}
+
+				let df = DeflateCompressLevel(payload, lvl)
+				match DeflateDecompress(df) {
+					.Ok(out) => {
+						if !EqualBytes(out, payload) {
+							return 5
+						}
+					}
+					.Err(_) => return 6
+				}
+
+				// Interleave concurrent decompression-bomb rejection check.
+				match GzipDecompressBounded(bombGz, 4096) {
+					.Ok(_) => return 7
+					.Err(e) => {
+						if e.kind != GzipErrorKind.LimitExceeded {
+							return 8
+						}
+					}
+				}
+				round += 1
+			}
+			0
+		})
+
+		w += 1
+	}
+
+	var failures: I64 = 0
+	for task in tasks {
+		let code = task.Join()
+		if code != 0 {
+			failures += 1
+			t.Fail("concurrent worker failed with error code ${code}")
+		}
+	}
+	t.Equal(failures, 0, "all concurrent multi-worker codec parity tasks must succeed")
+}

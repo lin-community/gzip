@@ -19,9 +19,8 @@ const DEFLATE_FAST_ERR_BAD_DIST: I64 = -4
 const DEFLATE_FAST_ERR_RESERVED_DIST: I64 = -5
 const DEFLATE_FAST_ERR_BAD_OFFSET: I64 = -6
 
-// SAFETY: caller pins `src` (length `srcLen`), `litTbl` (length `litMask + 1`), `distTbl` (length `distMask + 1`),
-// and `dst` (capacity >= `fastOutLimit + 274`); loop conditions keep `bytePos <= srcLen - 8` and `outLen < fastOutLimit`,
-// guaranteeing every 8-byte bitstream refill and up to 258-byte + 16-byte wild-copy stays in bounds.
+// SAFETY: caller pins `src` (`srcLen`), `litTbl` (`litMask+1`), `distTbl` (`distMask+1`), and `dst` (cap >= `fastOutLimit+274`);
+// loop guards `bytePos <= srcLen - 8` and `outLen < fastOutLimit` bound every 8B refill and 258B+16B wild-copy.
 @NoGC
 @Unsafe
 fun DecodeBlockFastKernel(

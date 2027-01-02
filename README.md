@@ -22,11 +22,35 @@ Pure-Lin RFC 1951 DEFLATE, RFC 1950 `zlib`, and RFC 1952 `gzip` compression and 
 
 ```toml
 [dependencies]
-"lin-community/gzip" = "0.3.2"
+"lin-community/gzip" = "0.3.7"
 ```
 
 ```bash
 lin fetch
+```
+
+## Benchmarks (`Lin 0.22.0`, `aarch64-macos`)
+
+Measured locally with `lin bench --opt speed --time 100ms --samples 3 .` on `Lin 0.22.0` (`aarch64-macos`, `gzip 0.3.7`):
+
+| Benchmark | Median | Throughput | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `crc32_64k` | `61.2 us` | `930.0 MB/s` | `0 B` | `0` |
+| `adler32_64k` | `18.4 us` | `3.02 GB/s` | `0 B` | `0` |
+| `gzip_compress_64k` | `275.1 us` | `206.7 MB/s` | `181.7 KB` | `29` |
+| `deflate_compress_4k` | `56.1 us` | `57.9 MB/s` | `42.5 KB` | `29` |
+| `gzip_decompress_64k` | `155.7 us` | `365.4 MB/s` | `165.8 KB` | `12` |
+| `deflate_decompress_64k` | `125.9 us` | `451.7 MB/s` | `162.7 KB` | `12` |
+
+## Verification
+
+```bash
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
+lin test --no-cache --ubsan .
 ```
 
 ## Usage
